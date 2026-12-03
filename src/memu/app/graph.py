@@ -9,7 +9,7 @@ from time import perf_counter
 from typing import Any
 
 import numpy as np
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from memu.app.category_summary_journal import append_category_summary_journal
 from memu.app.dossier import DossierRevisionStaleError
@@ -356,7 +356,16 @@ class GraphMixin:
             entity = next((entity for entity in store.entity_repo.list_all(where) if entity.id == raw_id), None)
             return self._entity_node(entity) if entity is not None else None
 
-        item = store.memory_item_repo.list_items_by_ids({raw_id}, where).get(raw_id)
+        if kind == "memory-ref":
+            memory_ref = _normalize_search_memory_ref(raw_id)
+            if memory_ref is None:
+                return None
+            try:
+                item = self.resolve_memory_ref(memory_ref, where or {})
+            except KeyError:
+                return None
+        else:
+            item = store.memory_item_repo.list_items_by_ids({raw_id}, where).get(raw_id)
         if item is None:
             return None
 
@@ -1484,6 +1493,32 @@ class GraphMixin:
             )
         )
         pending_items = []
+        previous_summaries = {}
+        removals = []
+        if session_cm := self._sqlite_write_session(store):
+            with session_cm as session:
+                if pending_ids:
+                    history = session.execute(
+                        text("""
+                            SELECT h.memory_item_id, h.summary_before, h.summary_after, h.edited_by
+                            FROM memory_item_edit_history h
+                            WHERE h.rowid IN (
+                                SELECT max(rowid) FROM memory_item_edit_history
+                                WHERE memory_item_id IN :ids GROUP BY memory_item_id
+                            )
+                        """).bindparams(bindparam("ids", expanding=True)),
+                        {"ids": sorted(pending_ids)},
+                    )
+                    previous_summaries = {
+                        item_id: before for item_id, before, after, author in history
+                        if author == "atomic:agent" and items[item_id].summary == after
+                    }
+                if where and "user_id" in where and "soul_id" in where:
+                    removals = [dict(row) for row in session.execute(text("""
+                        SELECT memory_id, memory_ref FROM atomic_memory_removals
+                        WHERE user_id = :user_id AND soul_id = :soul_id
+                        ORDER BY id DESC LIMIT 100
+                    """), dict(where)).mappings()]
         for item in pending_source:
             node = self._memory_node(
                 item,
@@ -1491,6 +1526,8 @@ class GraphMixin:
                 category_ids=category_ids_by_item.get(item.id, []),
                 dossier_usages=dossier_usages.get(item.id, []),
             )
+            if item.id in previous_summaries:
+                node["previous_summary"] = previous_summaries[item.id]
             cluster_info = clusters.get(item.id, {})
             if cluster_info:
                 node["similar_to"] = cluster_info["similar_to"]
@@ -1522,7 +1559,10 @@ class GraphMixin:
                 )
             )
         ]
-        return {"items": pending_items, "categories": pending_categories}
+        result: dict[str, Any] = {"items": pending_items, "categories": pending_categories}
+        if removals:
+            result["recent_removals"] = removals
+        return result
 
     def graph_approve_memory(
         self,
@@ -1564,6 +1604,7 @@ class GraphMixin:
         where: Mapping[str, Any] | None = None,
         require_all: bool = False,
         expected_summaries: Mapping[str, str] | None = None,
+        record_atomic_removals: bool = False,
     ) -> list[dict[str, Any]]:
         raw_ids = list(dict.fromkeys(str(item_id or "").removeprefix("memory:") for item_id in item_ids))
         raw_ids = [item_id for item_id in raw_ids if item_id]
@@ -1611,6 +1652,18 @@ class GraphMixin:
 
             for item_id in sorted(group_ids):
                 store.memory_item_repo.hard_delete_item(item_id, where=scope, session=session)
+            if record_atomic_removals and group_ids:
+                session.execute(
+                    text("""
+                        INSERT INTO atomic_memory_removals (user_id, soul_id, memory_id, memory_ref)
+                        VALUES (:user_id, :soul_id, :memory_id, :memory_ref)
+                    """),
+                    [
+                        {"user_id": scope["user_id"], "soul_id": scope["soul_id"], "memory_id": item_id,
+                         "memory_ref": all_items[item_id].memory_ref}
+                        for item_id in sorted(group_ids)
+                    ],
+                )
             session.commit()
         return [
             self._memory_node(
@@ -1628,6 +1681,7 @@ class GraphMixin:
         *,
         where: Mapping[str, Any] | None = None,
         expected_summary: str | None = None,
+        record_atomic_removals: bool = False,
     ) -> dict[str, Any] | None:
         kind, _, raw_id = str(item_id or "").partition(":")
         if not raw_id:
@@ -1635,7 +1689,10 @@ class GraphMixin:
         if kind != "memory" or not raw_id:
             raise ValueError("only memory deletion is supported")
         expected = {raw_id: expected_summary} if expected_summary is not None else None
-        deleted = self.graph_delete_memories([raw_id], where=where, expected_summaries=expected)
+        deleted = self.graph_delete_memories(
+            [raw_id], where=where, expected_summaries=expected,
+            record_atomic_removals=record_atomic_removals,
+        )
         return deleted[0] if deleted else None
 
     async def graph_search(

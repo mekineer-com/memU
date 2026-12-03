@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
 from memu.app import category_summary_journal
@@ -1464,6 +1465,10 @@ def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embeddin
         assert [node["memory_id"] for node in out["nodes"]] == [active.id]
 
     inactive_out = asyncio.run(service.graph_search(f"M{inactive.memory_ref}", where=scope))
+    assert service.graph_memory(f"memory-ref:M{inactive.memory_ref}", where=scope)["id"] == f"memory:{inactive.id}"
+    assert service.graph_memory(
+        f"memory-ref:M{inactive.memory_ref}", where={"user_id": "empty_scope", "soul_id": "s"},
+    ) is None
     entity_excluded_out = asyncio.run(
         service.graph_search(f"M{active.memory_ref}", where=scope, exclude_entity_id=entity.id)
     )
@@ -2041,10 +2046,14 @@ def test_graph_pending_and_memory_approval_semantics():
     service._select_embedding_client = lambda _ctx: _Embedder()  # type: ignore[method-assign]
 
     # Soul edit (approved=False) re-opens approval.
-    asyncio.run(service.graph_update_memory_summary(item.id, summary="siri edit", where=scope))
+    asyncio.run(service.graph_update_memory_summary(
+        item.id, summary="soul edit", where=scope, edited_by="atomic:agent",
+    ))
     pending = service.graph_list_pending(where=scope)["items"]
     assert [node["memory_id"] for node in pending] == [item.id]
     assert pending[0]["approved_at"] is None
+    assert pending[0]["previous_summary"] == item.summary
+    assert pending[0]["summary"] == "soul edit"
 
     service.graph_approve_memory(item.id, where=scope)
     assert service.graph_list_pending(where=scope)["items"] == []
@@ -2733,10 +2742,18 @@ def test_graph_delete_replacement_group_removes_hidden_versions_and_preserves_so
     deleted = service.graph_delete_memories(
         roots, where={**scope, "memory_type": "knowledge"}, require_all=True,
         expected_summaries={root: store.memory_item_repo.get_item(root).summary for root in roots},
+        record_atomic_removals=True,
     )
     assert [node["memory_id"] for node in deleted] == roots
     assert set(store.memory_item_repo.list_items(scope, include_superseded=True, include_merged=True)) == {keep.id}
     assert store.memory_item_repo.get_item(other.id).summary == "Other Soul"
+    removals = service.graph_list_pending(where=scope)["recent_removals"]
+    assert {row["memory_id"]: row["memory_ref"] for row in removals} == {
+        item.id: item.memory_ref for item in versions
+    }
+    assert "recent_removals" not in service.graph_list_pending(
+        where={"user_id": "TestOwner", "soul_id": "OtherSoul"},
+    )
     assert resource.id in store.resource_repo.list_resources(scope)
     assert service.graph_delete_memory(roots[0], where=scope) is None
     for item in versions:
@@ -2771,17 +2788,23 @@ def test_graph_delete_replacement_protects_cited_old_versions(anchor_role, merge
         user_data=scope, kind="lore" if anchor_role else "topic", anchor_role=anchor_role,
     )
     store.memory_category_repo.update_category(category_id=category.id, summary=f"Old evidence [M{old.memory_ref}].", where=scope)
+    historical = service.graph_memory(f"memory-ref:M{old.memory_ref}", where=scope)
+    assert historical["dossier_usages"] == [{
+        "id": f"category:{category.id}", "name": category.name,
+        "cited": True, "ref": f"[M{old.memory_ref}]",
+    }]
     root = old if delete_old else new
     with pytest.raises(MemoryCitationConflictError) as failure:
-        service.graph_delete_memories([unrelated.id, root.id], where=scope)
+        service.graph_delete_memories([unrelated.id, root.id], where=scope, record_atomic_removals=True)
     assert failure.value.usages[0]["ref"] == f"[M{old.memory_ref}]"
+    assert "recent_removals" not in service.graph_list_pending(where=scope)
     assert set(store.memory_item_repo.list_items(scope, include_superseded=True, include_merged=True)) == {old.id, new.id, unrelated.id}
     store.memory_category_repo.update_category(category_id=category.id, summary="Corrected prose.", where=scope)
     assert service.graph_delete_memory(root.id, where=scope)["memory_id"] == root.id
     assert set(store.memory_item_repo.list_items(scope, include_superseded=True)) == ({unrelated.id, new.id} if delete_old else {unrelated.id})
 
 
-@pytest.mark.parametrize("failure", ["cleanup", "snapshot"])
+@pytest.mark.parametrize("failure", ["cleanup", "snapshot", "record_removal"])
 def test_graph_delete_replacement_group_preflight_and_rollback(monkeypatch, failure):
     service = MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
@@ -2814,9 +2837,20 @@ def test_graph_delete_replacement_group_preflight_and_rollback(monkeypatch, fail
             return original(item_id, **kwargs)
 
         monkeypatch.setattr(store.memory_item_repo, "hard_delete_item", fail_second)
-    error = RuntimeError if failure == "cleanup" else ValueError
+    if failure == "record_removal":
+        with store._sessions.engine.begin() as conn:
+            conn.exec_driver_sql("""
+                CREATE TRIGGER fail_removal_record BEFORE INSERT ON atomic_memory_removals
+                BEGIN SELECT RAISE(ABORT, 'injected removal record failure'); END
+            """)
+    error = {"cleanup": RuntimeError, "snapshot": ValueError, "record_removal": IntegrityError}[failure]
     with pytest.raises(error):
-        service.graph_delete_memory(new.id, where=scope, expected_summary="Stale text" if failure == "snapshot" else "New fact")
+        service.graph_delete_memory(
+            new.id, where=scope,
+            expected_summary="Stale text" if failure == "snapshot" else "New fact",
+            record_atomic_removals=True,
+        )
+    assert "recent_removals" not in service.graph_list_pending(where=scope)
     assert set(store.memory_item_repo.list_items(scope, include_superseded=True, include_merged=True)) == {old.id, new.id, duplicate.id}
     assert store.triple_repo.get_edges_from(old.id, "evolved_into", where=scope)
     assert {relation.item_id for relation in store.category_item_repo.list_relations(scope)} == {old.id, new.id}

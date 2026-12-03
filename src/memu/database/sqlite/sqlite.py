@@ -257,6 +257,15 @@ ON memory_item_edit_history(memory_item_id, edited_at)
         self._ensure_model_score_calibration_table()
         self._ensure_memory_item_edit_history_table()
         with self._sessions.engine.begin() as conn:
+            conn.exec_driver_sql("""
+                CREATE TABLE IF NOT EXISTS atomic_memory_removals (
+                    id INTEGER PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    soul_id TEXT NOT NULL,
+                    memory_id TEXT NOT NULL,
+                    memory_ref INTEGER
+                )
+            """)
             conn.exec_driver_sql(
                 "CREATE TABLE IF NOT EXISTS embedding_profile ("
                 "id INTEGER PRIMARY KEY CHECK (id = 1), profile TEXT NOT NULL)"
