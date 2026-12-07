@@ -1445,6 +1445,16 @@ def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embeddin
             subject_id=inactive.id, subject_kind="memory", predicate="evolved_into",
             object_id=successor.id, object_kind="memory",
         ), user_data=scope)
+    store.memory_item_repo.update_item(item_id=successor.id, merged_into=active.id)
+    foreign = store.memory_item_repo.create_item(
+        memory_type="knowledge", summary="Other scope", embedding=[1.0],
+        user_data={**scope, "soul_id": "other"},
+    )
+    for target, valid_to in ((foreign, None), (active, datetime(2025, 1, 1, tzinfo=UTC))):
+        store.triple_repo.add(Triple(
+            subject_id=inactive.id, subject_kind="memory", predicate="evolved_into",
+            object_id=target.id, object_kind="memory", valid_to=valid_to,
+        ), user_data=scope)
 
     def _embedding_must_not_run(_ctx):
         raise AssertionError("exact memory-reference search must not embed")
@@ -1464,7 +1474,9 @@ def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embeddin
         assert "historical" not in out["nodes"][0]
 
     inactive_out = asyncio.run(service.graph_search(f"M{inactive.memory_ref}", where=scope))
-    assert service.graph_memory(f"memory:{active.id}", where=scope)["historical"] is False
+    active_detail = service.graph_memory(f"memory:{active.id}", where=scope)
+    assert active_detail["historical"] is False
+    assert "successor_ids" not in active_detail
     for key in (inactive.id, f"memory:{inactive.id}", f"memory-ref:M{inactive.memory_ref}"):
         detail = service.graph_memory(key, where=scope)
         assert detail["id"] == f"memory:{inactive.id}"
@@ -1472,6 +1484,7 @@ def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embeddin
         assert detail["memory_ref"] == inactive.memory_ref
         assert detail["summary"] == inactive.summary
         assert detail["historical"] is True
+        assert detail["successor_ids"] == [f"memory:{successor.id}"]
     assert service.graph_memory(f"M{inactive.memory_ref}", where=scope) is None
     assert service.graph_memory(
         f"memory-ref:M{inactive.memory_ref}", where={"user_id": "empty_scope", "soul_id": "s"},

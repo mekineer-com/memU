@@ -404,6 +404,18 @@ class GraphMixin:
         )
         if include_historical:
             node["historical"] = historical
+        if historical:
+            successor_ids = {
+                edge.object_id
+                for edge in store.triple_repo.get_edges_from(item.id, "evolved_into", where=where)
+                if edge.subject_kind == edge.object_kind == "memory"
+            }
+            if item.merged_into:
+                successor_ids.add(item.merged_into)
+            successors = store.memory_item_repo.list_items_by_ids(
+                successor_ids, where, include_superseded=True, include_merged=True,
+            )
+            node["successor_ids"] = [f"memory:{successor_id}" for successor_id in sorted(successors)]
         return node
 
     def graph_atomic_atoms(
