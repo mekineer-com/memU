@@ -348,7 +348,7 @@ class GraphMixin:
         item_id = str(item_id or "")
         kind, _, raw_id = item_id.partition(":")
         if not raw_id:
-            kind, raw_id = ("memory-ref" if _normalize_search_memory_ref(kind) else "memory"), kind
+            kind, raw_id = "memory", kind
         if kind == "category":
             category = store.memory_category_repo.list_categories(where).get(raw_id)
             if category is None:
@@ -970,10 +970,10 @@ class GraphMixin:
         item = all_items.get(memory_id)
         if item is None:
             raise KeyError(f"memory not found in scope: {memory_id}")
-        if memory_id not in store.memory_item_repo.list_items_by_ids(
+        if attached and memory_id not in store.memory_item_repo.list_items_by_ids(
             {memory_id}, scope, session=session
         ):
-            raise ValueError("only active memories may change dossier membership")
+            raise ValueError("only active memories may be attached")
 
         relation_scope = {**scope, "category_id": category_id}
         relations = store.category_item_repo.list_relations(relation_scope, session=session)

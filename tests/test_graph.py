@@ -1465,14 +1465,14 @@ def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embeddin
 
     inactive_out = asyncio.run(service.graph_search(f"M{inactive.memory_ref}", where=scope))
     assert service.graph_memory(f"memory:{active.id}", where=scope)["historical"] is False
-    for key in (inactive.id, f"memory:{inactive.id}", f"M{inactive.memory_ref}",
-                f"memory-ref:[M{inactive.memory_ref}]"):
+    for key in (inactive.id, f"memory:{inactive.id}", f"memory-ref:M{inactive.memory_ref}"):
         detail = service.graph_memory(key, where=scope)
         assert detail["id"] == f"memory:{inactive.id}"
         assert detail["memory_id"] == inactive.id
         assert detail["memory_ref"] == inactive.memory_ref
         assert detail["summary"] == inactive.summary
         assert detail["historical"] is True
+    assert service.graph_memory(f"M{inactive.memory_ref}", where=scope) is None
     assert service.graph_memory(
         f"memory-ref:M{inactive.memory_ref}", where={"user_id": "empty_scope", "soul_id": "s"},
     ) is None
@@ -2362,18 +2362,22 @@ def test_graph_category_membership_is_atomic_idempotent_and_citation_guarded():
             expected_displayed_summary="stale",
             where=scope,
         )
-    for attached in (True, False):
-        with pytest.raises(ValueError, match="only active"):
-            _review_category_membership(service,
-                category.id,
-                inactive.id,
-                attached=attached,
-                expected_displayed_summary=summary,
-                where=scope,
-            )
-    assert inactive.id in {member["memory_id"] for member in service.graph_memory(
-        f"category:{category.id}", where=scope,
-    )["members"]}
+    with pytest.raises(ValueError, match="only active"):
+        _review_category_membership(service,
+            category.id, inactive.id, attached=True, expected_displayed_summary=summary, where=scope,
+        )
+    citing_inactive = f"{summary} Former evidence {service.format_memory_ref(inactive)}."
+    store.memory_category_repo.update_category(category_id=category.id, summary=citing_inactive, where=scope)
+    with pytest.raises(DossierMembershipConflictError, match="remove .* from dossier text"):
+        _review_category_membership(service,
+            category.id, inactive.id, attached=False, expected_displayed_summary=citing_inactive, where=scope,
+        )
+    store.memory_category_repo.update_category(category_id=category.id, summary=summary, where=scope)
+    detached = _review_category_membership(service,
+        category.id, inactive.id, attached=False, expected_displayed_summary=summary, where=scope,
+    )
+    assert inactive.id not in {member["memory_id"] for member in detached["members"]}
+    assert service.graph_memory(f"memory:{inactive.id}", where=scope)["summary"] == inactive.summary
     anchor = store.memory_category_repo.get_or_create_category(
         name="companion",
         description="The companion anchor.",
