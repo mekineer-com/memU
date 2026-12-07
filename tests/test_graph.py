@@ -1403,7 +1403,8 @@ def test_graph_search_requires_query():
         asyncio.run(service.graph_search(" ", where={"user_id": "u", "soul_id": "s"}))
 
 
-def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embedding():
+@pytest.mark.parametrize("merged", [False, True])
+def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embedding(merged):
     service = MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
         user_config={"model": GraphScope},
@@ -1437,16 +1438,13 @@ def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embeddin
     )
     service.graph_attach_entity(active.id, entity.id, where=scope)
     store.category_item_repo.link_item_category(active.id, category.id, scope)
-    store.triple_repo.add(
-        Triple(
-            subject_id=inactive.id,
-            subject_kind="memory",
-            predicate="evolved_into",
-            object_id=successor.id,
-            object_kind="memory",
-        ),
-        user_data=scope,
-    )
+    if merged:
+        store.memory_item_repo.update_item(item_id=inactive.id, merged_into=successor.id)
+    else:
+        store.triple_repo.add(Triple(
+            subject_id=inactive.id, subject_kind="memory", predicate="evolved_into",
+            object_id=successor.id, object_kind="memory",
+        ), user_data=scope)
 
     def _embedding_must_not_run(_ctx):
         raise AssertionError("exact memory-reference search must not embed")
@@ -1463,12 +1461,30 @@ def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embeddin
     ):
         out = asyncio.run(service.graph_search(query, where=scope))
         assert [node["memory_id"] for node in out["nodes"]] == [active.id]
+        assert "historical" not in out["nodes"][0]
 
     inactive_out = asyncio.run(service.graph_search(f"M{inactive.memory_ref}", where=scope))
-    assert service.graph_memory(f"memory-ref:M{inactive.memory_ref}", where=scope)["id"] == f"memory:{inactive.id}"
+    assert service.graph_memory(f"memory:{active.id}", where=scope)["historical"] is False
+    for key in (inactive.id, f"memory:{inactive.id}", f"M{inactive.memory_ref}",
+                f"memory-ref:[M{inactive.memory_ref}]"):
+        detail = service.graph_memory(key, where=scope)
+        assert detail["id"] == f"memory:{inactive.id}"
+        assert detail["memory_id"] == inactive.id
+        assert detail["memory_ref"] == inactive.memory_ref
+        assert detail["summary"] == inactive.summary
+        assert detail["historical"] is True
     assert service.graph_memory(
         f"memory-ref:M{inactive.memory_ref}", where={"user_id": "empty_scope", "soul_id": "s"},
     ) is None
+    assert service.graph_memory(
+        f"memory:{inactive.id}", where={"user_id": "empty_scope", "soul_id": "s"},
+    ) is None
+    assert asyncio.run(service.graph_update_memory_summary(
+        inactive.id, summary="Rewritten history", where=scope, expected_summary=inactive.summary,
+    )) is None
+    assert service.graph_approve_memory(inactive.id, where=scope, expected_summary=inactive.summary) is None
+    assert service.graph_attach_entity(inactive.id, entity.id, where=scope) is None
+    assert service.graph_detach_entity(inactive.id, entity.id, where=scope) is None
     entity_excluded_out = asyncio.run(
         service.graph_search(f"M{active.memory_ref}", where=scope, exclude_entity_id=entity.id)
     )
@@ -2346,14 +2362,18 @@ def test_graph_category_membership_is_atomic_idempotent_and_citation_guarded():
             expected_displayed_summary="stale",
             where=scope,
         )
-    with pytest.raises(ValueError, match="only active"):
-        _review_category_membership(service,
-            category.id,
-            inactive.id,
-            attached=True,
-            expected_displayed_summary=summary,
-            where=scope,
-        )
+    for attached in (True, False):
+        with pytest.raises(ValueError, match="only active"):
+            _review_category_membership(service,
+                category.id,
+                inactive.id,
+                attached=attached,
+                expected_displayed_summary=summary,
+                where=scope,
+            )
+    assert inactive.id in {member["memory_id"] for member in service.graph_memory(
+        f"category:{category.id}", where=scope,
+    )["members"]}
     anchor = store.memory_category_repo.get_or_create_category(
         name="companion",
         description="The companion anchor.",
@@ -2766,8 +2786,8 @@ def test_graph_delete_replacement_group_removes_hidden_versions_and_preserves_so
 
 
 @pytest.mark.parametrize("anchor_role", [None, "soul"])
-@pytest.mark.parametrize("merged, delete_old", [(False, False), (True, False), (True, True)])
-def test_graph_delete_replacement_protects_cited_old_versions(anchor_role, merged, delete_old):
+@pytest.mark.parametrize("merged", [False, True])
+def test_graph_delete_replacement_protects_cited_old_versions(anchor_role, merged):
     service = MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
         user_config={"model": GraphScope},
@@ -2793,15 +2813,21 @@ def test_graph_delete_replacement_protects_cited_old_versions(anchor_role, merge
         "id": f"category:{category.id}", "name": category.name,
         "cited": True, "ref": f"[M{old.memory_ref}]",
     }]
-    root = old if delete_old else new
+    for record in (False, True):
+        assert service.graph_delete_memory(
+            old.id, where=scope, expected_summary=old.summary, record_atomic_removals=record,
+        ) is None
     with pytest.raises(MemoryCitationConflictError) as failure:
-        service.graph_delete_memories([unrelated.id, root.id], where=scope, record_atomic_removals=True)
+        service.graph_delete_memories([unrelated.id, new.id], where=scope, record_atomic_removals=True)
     assert failure.value.usages[0]["ref"] == f"[M{old.memory_ref}]"
     assert "recent_removals" not in service.graph_list_pending(where=scope)
     assert set(store.memory_item_repo.list_items(scope, include_superseded=True, include_merged=True)) == {old.id, new.id, unrelated.id}
     store.memory_category_repo.update_category(category_id=category.id, summary="Corrected prose.", where=scope)
-    assert service.graph_delete_memory(root.id, where=scope)["memory_id"] == root.id
-    assert set(store.memory_item_repo.list_items(scope, include_superseded=True)) == ({unrelated.id, new.id} if delete_old else {unrelated.id})
+    assert service.graph_delete_memory(old.id, where=scope) is None
+    assert service.graph_delete_memory(new.id, where=scope)["memory_id"] == new.id
+    assert set(store.memory_item_repo.list_items(scope, include_superseded=True, include_merged=True)) == {unrelated.id}
+    assert service.graph_memory(f"memory:{old.id}", where=scope) is None
+    assert service.graph_memory(f"memory-ref:M{old.memory_ref}", where=scope) is None
 
 
 @pytest.mark.parametrize("failure", ["cleanup", "snapshot", "record_removal"])

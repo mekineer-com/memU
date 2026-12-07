@@ -337,12 +337,18 @@ class GraphMixin:
         ]
         return node
 
-    def graph_memory(self, item_id: str, *, where: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    def graph_memory(
+        self,
+        item_id: str,
+        *,
+        where: Mapping[str, Any] | None = None,
+        include_historical: bool = True,
+    ) -> dict[str, Any] | None:
         store = self._get_database()
         item_id = str(item_id or "")
         kind, _, raw_id = item_id.partition(":")
         if not raw_id:
-            kind, raw_id = "memory", kind
+            kind, raw_id = ("memory-ref" if _normalize_search_memory_ref(kind) else "memory"), kind
         if kind == "category":
             category = store.memory_category_repo.list_categories(where).get(raw_id)
             if category is None:
@@ -361,11 +367,15 @@ class GraphMixin:
             if memory_ref is None:
                 return None
             try:
-                item = self.resolve_memory_ref(memory_ref, where or {})
+                raw_id = self.resolve_memory_ref(memory_ref, where or {}).id
             except KeyError:
                 return None
-        else:
-            item = store.memory_item_repo.list_items_by_ids({raw_id}, where).get(raw_id)
+        item = store.memory_item_repo.list_items_by_ids({raw_id}, where).get(raw_id)
+        historical = item is None
+        if historical and include_historical:
+            item = store.memory_item_repo.list_items_by_ids(
+                {raw_id}, where, include_superseded=True, include_merged=True,
+            ).get(raw_id)
         if item is None:
             return None
 
@@ -385,13 +395,16 @@ class GraphMixin:
         ]
         entity_pairs = self._entity_pairs_by_memory([item.id], where or {}).get(item.id, [])
         dossier_usages = self._dossier_usages_by_item([item], categories, relations).get(item.id, [])
-        return self._memory_node(
+        node = self._memory_node(
             item,
             category_names=category_names,
             category_ids=category_ids,
             entity_pairs=entity_pairs,
             dossier_usages=dossier_usages,
         )
+        if include_historical:
+            node["historical"] = historical
+        return node
 
     def graph_atomic_atoms(
         self,
@@ -957,10 +970,10 @@ class GraphMixin:
         item = all_items.get(memory_id)
         if item is None:
             raise KeyError(f"memory not found in scope: {memory_id}")
-        if attached and memory_id not in store.memory_item_repo.list_items_by_ids(
+        if memory_id not in store.memory_item_repo.list_items_by_ids(
             {memory_id}, scope, session=session
         ):
-            raise ValueError("only active memories may be attached")
+            raise ValueError("only active memories may change dossier membership")
 
         relation_scope = {**scope, "category_id": category_id}
         relations = store.category_item_repo.list_relations(relation_scope, session=session)
@@ -1605,6 +1618,7 @@ class GraphMixin:
         require_all: bool = False,
         expected_summaries: Mapping[str, str] | None = None,
         record_atomic_removals: bool = False,
+        active_roots_only: bool = False,
     ) -> list[dict[str, Any]]:
         raw_ids = list(dict.fromkeys(str(item_id or "").removeprefix("memory:") for item_id in item_ids))
         raw_ids = [item_id for item_id in raw_ids if item_id]
@@ -1616,7 +1630,9 @@ class GraphMixin:
             raise RuntimeError("Memory deletion requires SQLite")
         with session_cm as session:
             session.execute(text("BEGIN IMMEDIATE"))
-            items = store.memory_item_repo.list_items_by_ids(set(raw_ids), where, include_merged=True, session=session)
+            items = store.memory_item_repo.list_items_by_ids(
+                set(raw_ids), where, include_merged=not active_roots_only, session=session,
+            )
             missing = set(raw_ids) - items.keys()
             if require_all and missing:
                 raise KeyError(f"Memory items not found in scope: {sorted(missing)}")
@@ -1691,7 +1707,7 @@ class GraphMixin:
         expected = {raw_id: expected_summary} if expected_summary is not None else None
         deleted = self.graph_delete_memories(
             [raw_id], where=where, expected_summaries=expected,
-            record_atomic_removals=record_atomic_removals,
+            record_atomic_removals=record_atomic_removals, active_roots_only=True,
         )
         return deleted[0] if deleted else None
 
@@ -1735,7 +1751,7 @@ class GraphMixin:
                 resolved = self.resolve_memory_ref(memory_ref, scope)
             except KeyError:
                 return {"nodes": [], "limit": limit, "count": 0}
-            node = self.graph_memory(f"memory:{resolved.id}", where=scope)
+            node = self.graph_memory(f"memory:{resolved.id}", where=scope, include_historical=False)
             if node is None:
                 return {"nodes": [], "limit": limit, "count": 0}
             if since_days is not None:
