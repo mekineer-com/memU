@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
-from memu.app import category_summary_journal
+from memu.app import category_summary_journal, memorize_dedupe
 from memu.app.dossier import DossierRevisionStaleError
 from memu.app.graph import (
     DossierMembershipConflictError,
@@ -22,6 +22,7 @@ from memu.app.graph import (
     GraphMixin,
     MemoryCitationConflictError,
 )
+from memu.app.memorize import StructuredMemoryEntry
 from memu.app.service import MemoryService
 from memu.database.models import Triple
 
@@ -1839,14 +1840,17 @@ def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, t
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("from_chat", [False, True])
-def test_graph_create_memory_preserves_exact_text_and_sets_review_state(from_chat):
+@pytest.mark.parametrize(("from_chat", "role"), [
+    (False, "user"), (True, "user"), (True, "soul"), (True, None),
+    (True, "peer"), (True, "entity"), (True, "environment"),
+])
+def test_graph_create_memory_preserves_exact_text_and_sets_review_state(from_chat, role):
     service = MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
         user_config={"model": GraphScope},
     )
     store = service._get_database()
-    scope = {"user_id": "manual_user", "soul_id": "Manual Soul"}
+    scope = {"user_id": "Manual--User", "soul_id": "Manual Soul"}
     exact_text = "  The user wrote this memory exactly.\n"
 
     calls = []
@@ -1859,20 +1863,38 @@ def test_graph_create_memory_preserves_exact_text_and_sets_review_state(from_cha
     service._select_embedding_client = lambda _ctx: _Embedder()  # type: ignore[method-assign]
 
     if from_chat:
-        node = asyncio.run(service.graph_create_chat_memory(exact_text, where=scope, memory_type="profile"))
+        node = asyncio.run(service.graph_create_chat_memory(
+            exact_text, where=scope, memory_type="profile", source_role=role,
+        ))
     else:
         node = asyncio.run(service.graph_create_manual_memory(exact_text, where=scope))
     item = store.memory_item_repo.list_items(scope)[node["memory_id"]]
 
     assert node["summary"] == exact_text
     assert item.memory_type == ("profile" if from_chat else "knowledge")
-    assert item.source_role == (None if from_chat else "user")
+    assert item.source_role == role
     assert item.happened_at is None
     assert item.embedding == pytest.approx([0.4, 0.6])
     assert (item.approved_at is None) == from_chat
     assert calls[-1] == [exact_text]
     service.require_dossier_cutover_ready(scope)
     assert store.memory_item_repo.list_items({"user_id": "someone_else", "soul_id": "Manual Soul"}) == {}
+    if role in {"user", "soul"}:
+        messages = [{"role": "assistant" if role == "soul" else "user", "name": "Fictional Display Name"}]
+        speaker_map = service._build_speaker_map(messages, scope)
+        correction = StructuredMemoryEntry(
+            item.memory_type, "A fictional correction.", [], role, None, [0], None,
+            replaces_previous_fact=exact_text,
+        )
+        correction = service._attribute_memory(correction, speaker_map)
+        targets = asyncio.run(memorize_dedupe._find_supersede_targets(
+            structured_entries=[correction], store=store, embed_client=_Embedder(), user=scope, threshold=0.8,
+        ))
+        assert targets == {0: item.id}
+        expected_id = {"user": "user:manual_user", "soul": "soul:manual_soul"}[role]
+        assert item.speaker_id == correction.speaker_id == expected_id
+    else:
+        assert item.speaker_id is None
 
 
 def test_graph_create_manual_memory_rolls_back_failed_approval_and_retries(monkeypatch):

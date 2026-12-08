@@ -16,12 +16,12 @@ Based on [memU v1.4.0](https://github.com/NevaMind-AI/memU/blob/v1.4.0/README.md
 
 | Type | What it captures |
 |------|-----------------|
-| `profile` | What someone said or declared — about themselves or someone else |
-| `knowledge` | What was learned — facts, mechanisms, things worth carrying |
-| `behavior` | How someone acted — patterns, interaction styles, ways of being |
-| `social` | Dynamics between 2+ beings — how they are together, what they mean to each other |
+| `profile` | What someone says about themselves |
+| `knowledge` | A world fact |
+| `behavior` | How a being acts; observed, not stated |
+| `social` | Dynamics between beings |
 
-Pipeline-owned types (not extracted from conversation): `subconscious` (APImw background thoughts), `reflection` (consolidation), `episode` (summaries).
+An `episode` is a mini-story. Pipeline-owned types include `subconscious` (APImw background thoughts) and `reflection` (consolidation).
 
 **Routing and extraction:** Each conversation segment is routed once. The router splits it into titled episodes with summaries and may exclude memory types that do not apply (all types are kept by default). Each remaining type then gets its own extraction call over the segment, guided by those episode summaries. Conversations marked `memorize_chat=false` become background context (inline summaries for routing/extraction) rather than primary extraction targets.
 

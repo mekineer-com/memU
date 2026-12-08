@@ -13,6 +13,7 @@ from sqlalchemy import bindparam, text
 
 from memu.app.category_summary_journal import append_category_summary_journal
 from memu.app.dossier import DossierRevisionStaleError
+from memu.app.memorize_speakers import _normalize_speaker_slug
 from memu.database.models import DossierKind, MemoryCategory, MemoryType, Triple, entity_is_ignored, normalize_entity_name
 from memu.database.vector import cosine_similarity, cosine_topk
 from memu.utils.taxonomy import DOSSIER_KINDS, dossier_scope
@@ -1432,6 +1433,11 @@ class GraphMixin:
 
         store = self._get_database()
         scope = dict(where or {})
+        speaker_id = None
+        if source_role in {"user", "soul"}:
+            scoped_name = str(scope.get(f"{source_role}_id") or "").strip()
+            if scoped_name:
+                speaker_id = _normalize_speaker_slug(source_role, scoped_name)
         embedding_client = self._select_embedding_client(None)
         await self.ensure_dossier_anchors(scope, embedding_client=embedding_client)
         embedding = (await embedding_client.embed([text]))[0]
@@ -1445,6 +1451,7 @@ class GraphMixin:
                 embedding=embedding,
                 user_data=scope,
                 source_role=source_role,
+                speaker_id=speaker_id,
                 happened_at=happened_at,
                 session=session,
             )
