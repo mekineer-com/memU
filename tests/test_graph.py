@@ -2148,16 +2148,23 @@ def test_pending_dossier_requires_prose_and_tracks_description():
     )
     assert service.graph_list_pending(where=scope)["categories"] == []
 
+    def detail():
+        return service.graph_memory(f"category:{category.id}", where=scope)
+
+    assert detail()["summary"] == "A personal brief."
+    assert detail()["pending"] is False
     category = store.memory_category_repo.update_category(
         category_id=category.id,
         summary="A fuller account.",
     )
     pending = service.graph_list_pending(where=scope)["categories"]
+    assert pending[0]["pending"] is detail()["pending"] is True
     assert pending[0]["description"] == "A personal brief."
     assert pending[0]["approved_description"] is None
 
     approved = store.memory_category_repo.approve_category_summary(category.id, where=scope)
     assert approved.approved_description == approved.description
+    assert detail()["pending"] is False
     assert service.graph_list_pending(where=scope)["categories"] == []
 
     legacy = store.memory_category_repo.get_or_create_category(

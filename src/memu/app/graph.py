@@ -78,6 +78,13 @@ def _entity_conflict_payload(entity: Any) -> dict[str, Any]:
     }
 
 
+def _category_pending(category: Any) -> bool:
+    return category.summary is not None and (
+        category.summary != getattr(category, "approved_summary", None)
+        or (getattr(category, "kind", None) in DOSSIER_KINDS and category.description != getattr(category, "approved_description", None))
+    )
+
+
 def _iso(value: Any) -> str | None:
     return value.isoformat() if isinstance(value, datetime) else None
 
@@ -1575,14 +1582,7 @@ class GraphMixin:
                 memory_items_by_ref=items_by_ref,
             )
             for category in categories.values()
-            if category.summary is not None
-            and (
-                category.summary != getattr(category, "approved_summary", None)
-                or (
-                    category.kind in DOSSIER_KINDS
-                    and category.description != getattr(category, "approved_description", None)
-                )
-            )
+            if _category_pending(category)
         ]
         result: dict[str, Any] = {"items": pending_items, "categories": pending_categories}
         if removals:
@@ -2077,6 +2077,7 @@ class GraphMixin:
             "category_id": category.id,
             "label": category.name,
             "summary": category.summary or category.description,
+            "pending": _category_pending(category),
             "description": category.description,
             "previous_description": getattr(category, "previous_description", None),
             "approved_description": getattr(category, "approved_description", None),
