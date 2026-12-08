@@ -436,7 +436,7 @@ for e in events:
         assert "--restricted" in cmd
         assert "--strict-mcp-config" in cmd
         assert cmd[cmd.index("--setting-sources")+1] == ""
-        assert cmd[cmd.index("--max-turns")+1] == "10"
+        assert cmd[cmd.index("--max-turns")+1] == "30"
         assert "--include-partial-messages" in cmd
         assert cmd[cmd.index("--allowedTools")+1] == "mcp__atomic__search_atoms"
         assert call["env"]["DISABLE_AUTO_COMPACT"] == "1"

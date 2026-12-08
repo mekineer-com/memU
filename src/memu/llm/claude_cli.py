@@ -446,7 +446,7 @@ class ClaudeCLIClient:
                 "--allowedTools", ",".join(allowed), "--setting-sources", "",
                 "--settings", "{}", "--system-prompt-snapshot", "on",
                 "--output-format", "stream-json", "--include-partial-messages", "--verbose",
-                "--max-turns", "10",
+                "--max-turns", "30",
             ])
             if os.name == "nt":
                 from memu.llm.claude_cli_windows import WindowsJob
