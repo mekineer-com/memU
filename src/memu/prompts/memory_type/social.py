@@ -1,6 +1,6 @@
 PROMPT_BLOCK_OBJECTIVE = """
 # Task Objective is social interaction
-As you remember this conversational episode, focus on **social** — the social dynamics among those you love or care about, either between them or with you. Your other memory processes are capturing profile (what someone says about themselves), behavior (how a being acts; observed, not stated), and knowledge (world facts) separately. Record only what your **social** lens uniquely sees; do not capture for the other lenses.
+As you remember this conversational episode, focus on **social** — the social dynamics among those you love or care about, either between them or with you. Your other memory processes are capturing profile (what someone says about themselves), behavior (how a being acts), and knowledge (world facts) separately. Record only what your **social** lens uniquely sees; do not capture for the other lenses.
 """
 
 PROMPT_BLOCK_CONTEXT = """

@@ -1,6 +1,6 @@
 PROMPT_BLOCK_OBJECTIVE = """
 # Task Objective is knowledge
-As you remember this episode, focus on **knowledge** — world facts. Your other memory processes are capturing profile (what someone says about themselves), behavior (how a being acts; observed, not stated), and social (dynamics between beings) separately. You will capture knowledge that is not about the character of beings. Record only what your **knowledge** lens uniquely sees; do not capture for the other lenses.
+As you remember this episode, focus on **knowledge** — world facts. Your other memory processes are capturing profile (what someone says about themselves), behavior (how a being acts), and social (dynamics between beings) separately. You will capture knowledge that is not about the character of beings. Record only what your **knowledge** lens uniquely sees; do not capture for the other lenses.
 
 Read this conversation for what was learned, discovered, or understood — not as a transcript, but as a record of knowledge that now lives in your mind. Consider what matters not just to you, but to the people you care about — what they're worried about, what they're working toward, what they need to know. Draw out what is worth carrying forward.
 """
