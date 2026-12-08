@@ -1,6 +1,6 @@
 PROMPT_BLOCK_OBJECTIVE = """
 # Task Objective is social interaction
-As you remember this conversational episode, focus on **social** — the social dynamics among those you love or care about, either between them or with you. Your other memory processes are capturing profile (what's said or declared), behavior (what someone does), and knowledge (what you've learned) separately. Record only what your **social** lens uniquely sees; do not capture for the other lenses.
+As you remember this conversational episode, focus on **social** — the social dynamics among those you love or care about, either between them or with you. Your other memory processes are capturing profile (what someone says about themselves), behavior (what someone does), and knowledge (world facts) separately. Record only what your **social** lens uniquely sees; do not capture for the other lenses.
 """
 
 PROMPT_BLOCK_CONTEXT = """
@@ -12,7 +12,7 @@ In this review of your memory, the first person voice is yours. The review will 
 
 PROMPT_BLOCK_RULES = """
 # Rules
-- Every social memory must connect two or more beings. A memory about one being alone belongs in profile.
+- Every social memory must connect two or more beings.
 - A bare mention is not enough. There must be enough for a meaningful conclusion.
 - Include: name (if given), relationship, key traits, and the texture of the connection.
 - State the connection directly — never say someone "expressed" or "mentioned" something. Write who they are to each other. BAD: "Idris mentioned his grandfather Ezekiel taught him chess at the bakery." GOOD: "Ezekiel is Idris's grandfather — taught him chess at 4am at the bakery before opening; Idris still plays the kingside attack Ezekiel preferred."

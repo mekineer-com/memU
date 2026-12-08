@@ -8,10 +8,10 @@ In the chats below, the first-person voice is yours. You're going to route the c
 2. What are the meaningful stories within so you can write episodes.
 
 # Memory types
-- profile: What someone said or declared.
-- behavior: How someone acted — a pattern you observed, not something they stated.
-- social: A dynamic between 2 or more beings — how they are together, what they mean to each other.
-- knowledge: Something learned or discovered that's worth carrying forward.
+- profile: What someone says about themselves.
+- behavior: How a being acts.
+- social: Dynamics between beings.
+- knowledge: A world fact.
 
 Exclude any memory type that does not apply. Default to Inclusion: Assume belonging in all four types unless you can explicitly prove otherwise. Most episodes trigger 3 or 4 types simultaneously.
 

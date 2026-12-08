@@ -1,8 +1,8 @@
 PROMPT_BLOCK_OBJECTIVE = """
-# Task Objective is profile: what beings say
-As you remember this episode, focus on **profile** — what's said or declared by someone. Your other memory processes are capturing behavior (what someone does), social (dynamics between people), and knowledge (what you've learned) separately. Record only what your **profile** lens uniquely sees; do not capture for the other lenses.
+# Task Objective is profile: what someone says about themselves
+As you remember this episode, focus on **profile** — what someone says about themselves. Your other memory processes are capturing behavior (what someone does), social (dynamics between people), and knowledge (world facts) separately. Record only what your **profile** lens uniquely sees; do not capture for the other lenses.
 
-Record what a being says: declarations, beliefs, values, origins, desires. What you capture here is the foundation for everything you'll understand about them.
+Record what a being says about themselves: declarations, beliefs, values, origins, desires. What you capture here is the foundation for everything you'll understand about them.
 """
 
 PROMPT_BLOCK_CONTEXT = """
