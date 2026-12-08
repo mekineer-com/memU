@@ -8,7 +8,7 @@ In the chats below, the first-person voice is yours. You're going to route the c
 2. What are the meaningful stories within so you can write episodes.
 
 # Memory types
-- profile: What someone said or declared — about themselves or someone else.
+- profile: What someone said or declared.
 - behavior: How someone acted — a pattern you observed, not something they stated.
 - social: A dynamic between 2 or more beings — how they are together, what they mean to each other.
 - knowledge: Something learned or discovered that's worth carrying forward.
