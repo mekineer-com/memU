@@ -2782,6 +2782,8 @@ def test_graph_delete_replacement_group_removes_hidden_versions_and_preserves_so
             object_id=versions[after].id, object_kind="memory",
         ), user_data=scope)
     store.memory_item_repo.update_item(item_id=versions[0].id, merged_into=versions[2].id)
+    with pytest.raises(KeyError, match="not found"):
+        service.graph_delete_memories([versions[6].id], where=scope, require_all=True)
     roots = [versions[3].id, versions[2].id]
     deleted = service.graph_delete_memories(
         roots, where={**scope, "memory_type": "knowledge"}, require_all=True,

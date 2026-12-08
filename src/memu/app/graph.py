@@ -1630,7 +1630,6 @@ class GraphMixin:
         require_all: bool = False,
         expected_summaries: Mapping[str, str] | None = None,
         record_atomic_removals: bool = False,
-        active_roots_only: bool = False,
     ) -> list[dict[str, Any]]:
         raw_ids = list(dict.fromkeys(str(item_id or "").removeprefix("memory:") for item_id in item_ids))
         raw_ids = [item_id for item_id in raw_ids if item_id]
@@ -1642,9 +1641,7 @@ class GraphMixin:
             raise RuntimeError("Memory deletion requires SQLite")
         with session_cm as session:
             session.execute(text("BEGIN IMMEDIATE"))
-            items = store.memory_item_repo.list_items_by_ids(
-                set(raw_ids), where, include_merged=not active_roots_only, session=session,
-            )
+            items = store.memory_item_repo.list_items_by_ids(set(raw_ids), where, session=session)
             missing = set(raw_ids) - items.keys()
             if require_all and missing:
                 raise KeyError(f"Memory items not found in scope: {sorted(missing)}")
@@ -1719,7 +1716,7 @@ class GraphMixin:
         expected = {raw_id: expected_summary} if expected_summary is not None else None
         deleted = self.graph_delete_memories(
             [raw_id], where=where, expected_summaries=expected,
-            record_atomic_removals=record_atomic_removals, active_roots_only=True,
+            record_atomic_removals=record_atomic_removals,
         )
         return deleted[0] if deleted else None
 
