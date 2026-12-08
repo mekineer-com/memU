@@ -426,6 +426,10 @@ class GraphMixin:
                 successor_ids, where, include_superseded=True, include_merged=True,
             )
             node["successor_ids"] = [f"memory:{successor_id}" for successor_id in sorted(successors)]
+            node["successor_refs"] = {
+                f"memory:{row.id}": self.format_memory_ref(row.memory_ref)
+                for row in successors.values() if row.memory_ref is not None
+            }
         return node
 
     def graph_atomic_atoms(

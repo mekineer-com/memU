@@ -1485,6 +1485,7 @@ def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embeddin
         assert detail["summary"] == inactive.summary
         assert detail["historical"] is True
         assert detail["successor_ids"] == [f"memory:{successor.id}"]
+        assert detail["successor_refs"] == {f"memory:{successor.id}": f"[M{successor.memory_ref}]"}
     assert service.graph_memory(f"M{inactive.memory_ref}", where=scope) is None
     assert service.graph_memory(
         f"memory-ref:M{inactive.memory_ref}", where={"user_id": "empty_scope", "soul_id": "s"},
