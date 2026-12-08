@@ -1838,7 +1838,8 @@ def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, t
     assert list(tmp_path.iterdir()) == []
 
 
-def test_graph_create_manual_memory_preserves_and_approves_exact_text():
+@pytest.mark.parametrize("from_chat", [False, True])
+def test_graph_create_memory_preserves_exact_text_and_sets_review_state(from_chat):
     service = MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
         user_config={"model": GraphScope},
@@ -1856,14 +1857,18 @@ def test_graph_create_manual_memory_preserves_and_approves_exact_text():
 
     service._select_embedding_client = lambda _ctx: _Embedder()  # type: ignore[method-assign]
 
-    node = asyncio.run(service.graph_create_manual_memory(exact_text, where=scope))
+    if from_chat:
+        node = asyncio.run(service.graph_create_chat_memory(exact_text, where=scope, memory_type="profile"))
+    else:
+        node = asyncio.run(service.graph_create_manual_memory(exact_text, where=scope))
     item = store.memory_item_repo.list_items(scope)[node["memory_id"]]
 
     assert node["summary"] == exact_text
-    assert item.memory_type == "knowledge"
-    assert item.source_role == "user"
+    assert item.memory_type == ("profile" if from_chat else "knowledge")
+    assert item.source_role == (None if from_chat else "user")
+    assert item.happened_at is None
     assert item.embedding == pytest.approx([0.4, 0.6])
-    assert item.approved_at is not None
+    assert (item.approved_at is None) == from_chat
     assert calls[-1] == [exact_text]
     service.require_dossier_cutover_ready(scope)
     assert store.memory_item_repo.list_items({"user_id": "someone_else", "soul_id": "Manual Soul"}) == {}

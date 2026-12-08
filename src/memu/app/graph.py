@@ -4,22 +4,25 @@ import base64
 import logging
 import re
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from sqlalchemy import bindparam, text
 
 from memu.app.category_summary_journal import append_category_summary_journal
 from memu.app.dossier import DossierRevisionStaleError
-from memu.database.models import DossierKind, MemoryCategory, Triple, entity_is_ignored, normalize_entity_name
+from memu.database.models import DossierKind, MemoryCategory, MemoryType, Triple, entity_is_ignored, normalize_entity_name
 from memu.database.vector import cosine_similarity, cosine_topk
-from memu.utils.taxonomy import DOSSIER_KINDS
+from memu.utils.taxonomy import DOSSIER_KINDS, dossier_scope
 
 SEMANTIC_PREDICATES = ["caused_by", "evokes", "conflicts_with", "parallels", "shaped_by"]
 ENTITY_PROPERTY_KEYS = {"origin", "active", "relationship", "aliases", "source_refs", "ignored"}
 logger = logging.getLogger(__name__)
+
+ChatMemoryType = Literal["profile", "behavior", "social", "knowledge", "episode"]
+ChatMemorySourceRole = Literal["soul", "user", "peer", "entity", "environment"]
 
 
 def _normalize_search_memory_ref(value: str) -> int | None:
@@ -1382,6 +1385,44 @@ class GraphMixin:
         *,
         where: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        return await self._graph_create_memory(
+            text, where=where, memory_type="knowledge", source_role="user", approve=True,
+        )
+
+    async def graph_create_chat_memory(
+        self,
+        text: str,
+        *,
+        where: Mapping[str, Any],
+        memory_type: ChatMemoryType,
+        source_role: ChatMemorySourceRole | None = None,
+        day: date | None = None,
+    ) -> dict[str, Any]:
+        happened_at = None
+        if day is not None:
+            if memory_type != "episode":
+                raise ValueError("day is only allowed for episode memories")
+            happened_at = datetime.combine(day, time.min)
+            # SQLite rereads interpret event times in local time.
+            try:
+                happened_at.astimezone()
+            except (ValueError, OverflowError, OSError) as exc:
+                raise ValueError("day cannot be represented in local time") from exc
+        return await self._graph_create_memory(
+            text, where=dossier_scope(where), memory_type=memory_type, source_role=source_role, approve=False,
+            happened_at=happened_at,
+        )
+
+    async def _graph_create_memory(
+        self,
+        text: str,
+        *,
+        where: Mapping[str, Any] | None,
+        memory_type: MemoryType,
+        source_role: str | None,
+        approve: bool,
+        happened_at: datetime | None = None,
+    ) -> dict[str, Any]:
         if not text.strip():
             raise ValueError("text is required")
 
@@ -1392,17 +1433,19 @@ class GraphMixin:
         embedding = (await embedding_client.embed([text]))[0]
         session_cm = self._sqlite_write_session(store)
         if session_cm is None:
-            raise RuntimeError("Manual memory creation requires SQLite")
+            raise RuntimeError("Graph memory creation requires SQLite")
         with session_cm as session:
             item = store.memory_item_repo.create_item(
-                memory_type="knowledge",
+                memory_type=memory_type,
                 summary=text,
                 embedding=embedding,
                 user_data=scope,
-                source_role="user",
+                source_role=source_role,
+                happened_at=happened_at,
                 session=session,
             )
-            store.memory_item_repo.approve_item(item.id, where=scope, session=session)
+            if approve:
+                store.memory_item_repo.approve_item(item.id, where=scope, session=session)
             session.commit()
         node = self.graph_memory(f"memory:{item.id}", where=where)
         if node is None:
