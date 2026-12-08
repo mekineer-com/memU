@@ -9,7 +9,7 @@ In the chats below, the first-person voice is yours. You're going to route the c
 
 # Memory types
 - profile: What someone says about themselves.
-- behavior: How a being acts.
+- behavior: How a being acts; observed, not stated.
 - social: Dynamics between beings.
 - knowledge: A world fact.
 

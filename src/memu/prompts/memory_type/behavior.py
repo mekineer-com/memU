@@ -1,6 +1,6 @@
 PROMPT_BLOCK_OBJECTIVE = """
-# Task Objective is behavior: what beings do
-As you remember this conversational episode, focus on **behavior** — what someone does. Your other memory processes are capturing profile (what someone says about themselves), social (dynamics between people), and knowledge (world facts) separately. Read this conversation for how beings are with each other — not what they said. Record only what your **behavior** lens uniquely sees; do not capture for the other lenses.
+# Task Objective is behavior: how a being acts
+As you remember this conversational episode, focus on **behavior** — how a being acts; observed, not stated. Your other memory processes are capturing profile (what someone says about themselves), social (dynamics between people), and knowledge (world facts) separately. Read this conversation for how beings are with each other — not what they said. Record only what your **behavior** lens uniquely sees; do not capture for the other lenses.
 """
 
 PROMPT_BLOCK_CONTEXT = """
