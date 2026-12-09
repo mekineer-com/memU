@@ -354,6 +354,7 @@ class GraphMixin:
         *,
         where: Mapping[str, Any] | None = None,
         include_historical: bool = True,
+        include_ignored_mentions: bool = False,
     ) -> dict[str, Any] | None:
         store = self._get_database()
         item_id = str(item_id or "")
@@ -404,15 +405,21 @@ class GraphMixin:
             for rel in relations
             if rel.item_id == item.id and rel.category_id in categories
         ]
-        entity_pairs = self._entity_pairs_by_memory([item.id], where or {}).get(item.id, [])
+        mentions = self._entity_mentions_by_memory([item.id], where or {}).get(item.id, [])
         dossier_usages = self._dossier_usages_by_item([item], categories, relations).get(item.id, [])
         node = self._memory_node(
             item,
             category_names=category_names,
             category_ids=category_ids,
-            entity_pairs=entity_pairs,
+            entity_pairs=[(entity_id, name) for entity_id, name, ignored in mentions if not ignored],
             dossier_usages=dossier_usages,
         )
+        if include_ignored_mentions:
+            ignored_mentions = [
+                {"id": entity_id, "name": name} for entity_id, name, ignored in mentions if ignored
+            ]
+            if ignored_mentions:
+                node["ignored_entity_mentions"] = ignored_mentions
         if include_historical:
             node["historical"] = historical
         if historical:
@@ -1133,10 +1140,10 @@ class GraphMixin:
             ["mentions", *SEMANTIC_PREDICATES],
             where=where,
         )
-        entities_by_memory = self._entity_pairs_by_memory(memory_ids, where, triples=canvas_triples)
+        entities_by_memory = self._entity_mentions_by_memory(memory_ids, where, triples=canvas_triples)
         for atom in page:
             memory_id = str(atom["id"]).removeprefix("memory:")
-            pairs = entities_by_memory.get(memory_id, [])
+            pairs = [(entity_id, name) for entity_id, name, ignored in entities_by_memory.get(memory_id, []) if not ignored]
             atom["entity_ids"] = [entity_id for entity_id, _name in pairs]
             atom["entity_names"] = [name for _entity_id, name in pairs]
         graph_done = perf_counter()
@@ -2045,13 +2052,13 @@ class GraphMixin:
         nodes.sort(key=lambda node: (node["kind"], node.get("happened_at") or "", node["id"]))
         return {"nodes": nodes, "edges": list(edges.values()), "limit": limit, "count": len(nodes)}
 
-    def _entity_pairs_by_memory(
+    def _entity_mentions_by_memory(
         self,
         memory_ids: Iterable[str],
         where: Mapping[str, Any] | None,
         *,
         triples: Iterable[Any] | None = None,
-    ) -> dict[str, list[tuple[str, str]]]:
+    ) -> dict[str, list[tuple[str, str, bool]]]:
         store = self._get_database()
         ids = set(memory_ids)
         mention_triples: dict[str, list[Any]] = {}
@@ -2063,18 +2070,17 @@ class GraphMixin:
         for triple in source:
             if triple.predicate == "mentions" and triple.subject_id in ids and triple.object_kind == "entity":
                 mention_triples.setdefault(triple.subject_id, []).append(triple)
-        entities = {
-            entity.id: entity
+        mentions = {
+            entity.id: (f"entity:{entity.id}", entity.name, entity_is_ignored(entity))
             for entity in store.entity_repo.list_by_ids(
                 {triple.object_id for rows in mention_triples.values() for triple in rows},
                 where,
             )
-            if not entity_is_ignored(entity)
         }
         return {
             memory_id: sorted(
-                {(f"entity:{entities[row.object_id].id}", entities[row.object_id].name) for row in rows if row.object_id in entities},
-                key=lambda pair: pair[1].lower(),
+                {mentions[row.object_id] for row in rows if row.object_id in mentions},
+                key=lambda mention: mention[1].lower(),
             )
             for memory_id, rows in mention_triples.items()
         }

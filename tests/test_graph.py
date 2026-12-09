@@ -658,12 +658,24 @@ def test_ignored_entity_is_preserved_but_suppressed_until_restore():
     assert store.entity_repo.get_or_create("Noisy Topic", "topic", scope).id == entity.id
     with pytest.raises(EntityActionConflictError, match="ignored"):
         service.graph_attach_entity(fresh.id, entity.id, where=scope)
-    assert service.graph_memory(f"memory:{linked.id}", where=scope)["entity_ids"] == []
+    for key in (f"memory:{linked.id}", f"memory-ref:M{linked.memory_ref}"):
+        default_detail = service.graph_memory(key, where=scope)
+        assert "ignored_entity_mentions" not in default_detail
+        detail = service.graph_memory(key, where=scope, include_ignored_mentions=True)
+        assert detail["entity_ids"] == detail["entity_names"] == []
+        assert detail["ignored_entity_mentions"] == [{"id": f"entity:{entity.id}", "name": "Noisy Topic"}]
+        assert default_detail == {key: value for key, value in detail.items() if key != "ignored_entity_mentions"}
+    search = asyncio.run(service.graph_search(f"M{linked.memory_ref}", where=scope))["nodes"][0]
+    assert search["entity_ids"] == []
+    assert "ignored_entity_mentions" not in search
     assert service._find_entity_matches("Noisy Topic", store, scope) == []
     assert all(node["id"] != f"entity:{entity.id}" for node in service.graph_recent(where=scope)["nodes"])
 
     restored = service.graph_set_entity_ignored(entity.id, ignored=False, where=scope)
     assert restored["ignored"] is False
+    detail = service.graph_memory(f"memory:{linked.id}", where=scope, include_ignored_mentions=True)
+    assert detail["entity_ids"] == [f"entity:{entity.id}"]
+    assert "ignored_entity_mentions" not in detail
     assert service._find_entity_matches("A noisy topic.", store, scope)[0].id == entity.id
     assert service._find_entity_matches("A noisy topical example.", store, scope) == []
     short_name = store.entity_repo.create("Zed", "person", scope)
@@ -1870,6 +1882,7 @@ def test_graph_create_memory_preserves_exact_text_and_sets_review_state(from_cha
         node = asyncio.run(service.graph_create_manual_memory(exact_text, where=scope))
     item = store.memory_item_repo.list_items(scope)[node["memory_id"]]
 
+    assert service.graph_memory(node["id"], where=scope, include_ignored_mentions=True) == node
     assert node["summary"] == exact_text
     assert item.memory_type == ("profile" if from_chat else "knowledge")
     assert item.source_role == role
