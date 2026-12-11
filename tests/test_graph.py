@@ -525,10 +525,29 @@ def test_cross_type_merge_preserves_exact_pairs_through_later_merges():
     assert repo.get_or_create("East Cove", "city/location", other_scope).id != newer.id
     service.graph_set_entity_ignored(newer.id, ignored=True, where=scope)
     assert repo.get_or_create("East Cove", "city/location", scope).properties["ignored"] is True
-    repo.create("East Cove", "city/location", scope)
+    east = repo.create("East Cove", "city/location", scope)
     count = len(repo.list_all(scope))
     assert repo.get_or_create("East Cove", "city/location", scope) is None
     assert len(repo.list_all(scope)) == count
+    keeper = repo.list_by_ids({newer.id}, scope)[0]
+    repo.update(keeper.id, where=scope, aliases=[a for a in keeper.properties["aliases"] if a != "East Cove"])
+    assert repo.get_or_create("East Cove", "city/location", scope).id == east.id
+    assert repo.get_or_create("Paper Cove", "city/location", scope).id == keeper.id
+
+
+def test_primary_name_matching_with_empty_or_null_properties():
+    service = MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
+        user_config={"model": GraphScope},
+    )
+    db = service.database
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    boat, place = [db.entity_repo.create("Paper Cove", kind, scope) for kind in ("boat", "place")]
+    with db._sessions.session() as session:
+        session.connection().exec_driver_sql("UPDATE entities SET properties = NULL WHERE id = ?", (place.id,))
+        session.commit()
+    for entity in (boat, place):
+        assert db.entity_repo.get_or_create(entity.name, entity.entity_type, scope).id == entity.id
 
 
 def test_graph_merge_entities_blocks_inactive_relationship_without_writes():

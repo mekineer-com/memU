@@ -91,10 +91,10 @@ class SQLiteEntityRepo(SQLiteRepoBase, EntityRepo):
         for row in session.exec(stmt):
             props = row.properties or {}
             aliases = props.get("aliases", [])
-            ordinary = row.entity_type.casefold() == label and (row.normalized == normalized or (
+            current_name = row.normalized == normalized or (
                 isinstance(aliases, list) and any(normalize_entity_name(str(a or "")) == normalized for a in aliases)
-            ))
-            if not ordinary and pair not in props.get("merged_name_types", []):
+            )
+            if not current_name or (row.entity_type.casefold() != label and pair not in props.get("merged_name_types", [])):
                 continue
             if match is not None:
                 return None

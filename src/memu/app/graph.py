@@ -799,7 +799,7 @@ class GraphMixin:
                 continue
             other_names = [entity.name, *((entity.properties or {}).get("aliases") or [])]
             if absorbed_names & {normalize_entity_name(str(value or "")) for value in other_names}:
-                warnings.append(f"Name or alias also belongs to {entity.name}")
+                warnings.append(f"Name or alias also belongs to {entity.name}. If the type matches both, Memorize leaves the mention unlinked.")
             other_refs = set((entity.properties or {}).get("source_refs") or [])
             overlap = other_refs & set(source_refs)
             if overlap:
