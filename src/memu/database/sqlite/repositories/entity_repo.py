@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import or_, text
 from sqlmodel import select
 
 from memu.database.models import Entity, normalize_entity_name
@@ -78,7 +78,10 @@ class SQLiteEntityRepo(SQLiteRepoBase, EntityRepo):
         where: Mapping[str, Any],
         session: Any,
     ) -> Entity | None:
-        stmt = select(self._entity_model)
+        # Rows with no properties can only match their primary name.
+        stmt = select(self._entity_model).where(or_(
+            self._entity_model.normalized == normalized, self._entity_model.properties != {},
+        ))
         filters = self._build_filters(self._entity_model, where)
         if filters:
             stmt = stmt.where(*filters)
