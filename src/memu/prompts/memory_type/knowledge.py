@@ -45,7 +45,7 @@ PROMPT_BLOCK_CATEGORY = """
 For each memory item, propose a domain-specific category that fits the knowledge.
 
 ## Entities:
-Common nameable things, not abstract qualities or themes or schemas.
+Common nameable things, not abstract qualities or themes or schemas.{entity_type_hint}
 """
 
 PROMPT_BLOCK_OUTPUT = """

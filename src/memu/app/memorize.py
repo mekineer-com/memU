@@ -21,7 +21,7 @@ from memu.app.settings import CustomPrompt
 from memu.app.settings import MemorizeConfig
 from memu.app.dossier import RELEVANT_DOSSIERS_PER_EPISODE, render_dossier_index, select_active_dossiers
 from memu.app.dossier_revision import estimate_prompt_tokens, model_input_budget
-from memu.database.models import CategoryItem, MemoryCategory, MemoryItem, MemoryType, Resource
+from memu.database.models import CategoryItem, Entity, MemoryCategory, MemoryItem, MemoryType, Resource
 from memu.prompts.memory_type import (
     CUSTOM_PROMPTS as MEMORY_TYPE_CUSTOM_PROMPTS,
 )
@@ -78,10 +78,23 @@ def memory_type_target_items(min_chunk_tokens: int) -> str:
     return f"up to {target}"
 
 
+def _entity_type_suggestions(
+    entities: Sequence[Entity], scope: Mapping[str, Any] | None,
+) -> tuple[str, ...]:
+    if not scope or not scope.get("user_id") or not scope.get("soul_id"):
+        return ()
+    by_type: dict[str, dict[str, str]] = {}
+    for entity in entities:
+        label = entity.entity_type
+        if label:
+            by_type.setdefault(label.casefold(), {})[entity.id] = label
+    return tuple(min(labels.values()) for _, labels in sorted(by_type.items()) if len(labels) >= 2)
+
+
 def render_memory_type_prompt(
     *, memorize_config: MemorizeConfig, memory_type: MemoryType, resource_text: str,
     categories_str: str, soul_context_str: str, speaker_roster: Sequence[SpeakerRosterEntry] | None = None,
-    target_items: str = "", user_id: str = "user",
+    target_items: str = "", user_id: str = "user", entity_types: Sequence[str] = (),
 ) -> str:
     configured_prompt = memorize_config.memory_type_prompts.get(memory_type)
     if configured_prompt is None:
@@ -96,10 +109,15 @@ def render_memory_type_prompt(
         return resource_text
     template = re.sub(r"(?im)^.*do not create new memory categories.*\n?", "", template)
     speaker_roster_block = MemorizeMixin._format_speaker_roster_block_for_prompt(speaker_roster)
+    entity_type_hint = ""
+    if entity_types and memory_type in DEFAULT_MEMORY_TYPES:
+        labels = escape_prompt_value(", ".join(entity_types))
+        entity_type_hint = f"\nEntity types you already use: {labels}. Reuse one when it fits."
     rendered = template.format(
         resource=escape_prompt_value(resource_text), categories_str=escape_prompt_value(categories_str),
         soul_context=escape_prompt_value(soul_context_str), speaker_roster_block=speaker_roster_block,
         target_items=target_items, user_id=escape_prompt_value(user_id),
+        entity_type_hint=entity_type_hint,
     )
     if not target_items:
         rendered = re.sub(r"\*\*Target:[^*]*\*\*\s*", "", rendered)
@@ -494,6 +512,7 @@ class MemorizeMixin:
         extract_model = str(getattr(extract_client, "chat_model", "") or "").strip() or None
         memory_types = self._resolve_memory_types()
         speaker_entities = store.entity_repo.list_all(where=user_scope or {})
+        entity_types = _entity_type_suggestions(speaker_entities, user_scope)
         declared_entity_roster = self._list_declared_relationship_roster(entities=speaker_entities)
         entity_source_speaker_ids = speakers._build_entity_source_speaker_ids(speaker_entities)
 
@@ -714,6 +733,7 @@ class MemorizeMixin:
                     "categories_prompt_str": ep["dossier_context"]["categories_str"],
                     "dossier_context": ep["dossier_context"],
                     "speaker_roster": ep["speaker_roster"],
+                    "entity_types": entity_types,
                     "target_items_by_type": {mtype: target_per_memory_type},
                     "input_budget": input_budget,
                     "user_id": str(speaker_scope.get("user_id") or "user"),
@@ -1020,6 +1040,7 @@ class MemorizeMixin:
             categories_prompt_str=state["categories_prompt_str"],
             dossier_context=state.get("dossier_context"),
             speaker_roster=speaker_roster,
+            entity_types=_entity_type_suggestions(speaker_entities, scope),
             source_days=(image_day,) if image_day else tuple(
                 dict.fromkeys(
                     happened_at.date().isoformat()
@@ -1600,6 +1621,7 @@ class MemorizeMixin:
         categories_prompt_str: str,
         dossier_context: Mapping[str, Any] | None = None,
         speaker_roster: Sequence[SpeakerRosterEntry] | None = None,
+        entity_types: Sequence[str] = (),
         source_days: Sequence[str] | None = None,
         llm_client: Any | None = None,
         user_id: str = "user",
@@ -1615,6 +1637,7 @@ class MemorizeMixin:
             categories_prompt_str=categories_prompt_str,
             dossier_context=dossier_context,
             speaker_roster=speaker_roster,
+            entity_types=entity_types,
             source_days=source_days,
             default_source_message_ids=self._extract_message_indices(text)
             if modality == "conversation"
@@ -1737,6 +1760,7 @@ class MemorizeMixin:
         categories_prompt_str: str,
         dossier_context: Mapping[str, Any] | None = None,
         speaker_roster: Sequence[SpeakerRosterEntry] | None = None,
+        entity_types: Sequence[str] = (),
         target_items_by_type: Mapping[str, str] | None = None,
         input_budget: int | None = None,
         user_id: str = "user",
@@ -1749,6 +1773,7 @@ class MemorizeMixin:
                 categories_str=categories_prompt_str,
                 soul_context_str=soul_context_str,
                 speaker_roster=speaker_roster,
+                entity_types=entity_types,
                 target_items=(target_items_by_type or {}).get(mtype, ""),
                 user_id=user_id,
             ))
@@ -1770,6 +1795,7 @@ class MemorizeMixin:
         categories_prompt_str: str,
         dossier_context: Mapping[str, Any] | None = None,
         speaker_roster: Sequence[SpeakerRosterEntry] | None = None,
+        entity_types: Sequence[str] = (),
         default_source_message_ids: list[int] | None = None,
         source_days: Sequence[str] | None = None,
         llm_client: Any | None = None,
@@ -1782,7 +1808,7 @@ class MemorizeMixin:
             return []
         valid_pairs = prepared_prompts if prepared_prompts is not None else self._prepare_entry_prompts(
             resource_text=resource_text, memory_types=memory_types, categories_prompt_str=categories_prompt_str,
-            dossier_context=dossier_context, speaker_roster=speaker_roster,
+            dossier_context=dossier_context, speaker_roster=speaker_roster, entity_types=entity_types,
             target_items_by_type=target_items_by_type, input_budget=input_budget,
             user_id=user_id,
         )
@@ -2247,12 +2273,14 @@ class MemorizeMixin:
         categories_str: str,
         soul_context_str: str,
         speaker_roster: Sequence[SpeakerRosterEntry] | None = None,
+        entity_types: Sequence[str] = (),
         target_items: str = "",
         user_id: str = "user",
     ) -> str:
         return render_memory_type_prompt(
             memorize_config=self.memorize_config, memory_type=memory_type, resource_text=resource_text,
             categories_str=categories_str, soul_context_str=soul_context_str, speaker_roster=speaker_roster,
+            entity_types=entity_types,
             target_items=target_items, user_id=user_id if self.user_config.user_name is None else self.user_config.user_name,
         )
     @staticmethod

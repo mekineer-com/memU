@@ -8,6 +8,7 @@ import pytest
 
 from memu.app import memorize_parsing as parsing
 from memu.app import memorize_segments
+from memu.app.dossier_revision import estimate_prompt_tokens
 from memu.app.memorize import SpeakerRosterEntry, StructuredMemoryEntry
 from memu.app.service import MemoryService
 from memu.database.models import Triple
@@ -74,6 +75,90 @@ class _EmbedStub:
     async def embed(self, payloads: list[str]) -> list[list[float]]:
         self.payloads.append(list(payloads))
         return [[float(index), 1.0] for index, _payload in enumerate(payloads, start=1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["batch", "single"])
+async def test_extraction_suggests_current_types_of_distinct_scoped_entities(monkeypatch, path):
+    service = _service()
+    scope = {"user_id": "Fictional Botanist", "soul_id": "Fictional Garden"}
+    repo = service.database.entity_repo
+    singleton = repo.create("Paper Spade", "artifact", scope)
+    for index in range(2):
+        item = service.database.memory_item_repo.create_item(
+            memory_type="knowledge", summary=f"Using the Paper Spade, day {index}.",
+            embedding=[0.1, 0.2], user_data=scope,
+        )
+        service.database.triple_repo.add(
+            Triple(subject_id=item.id, subject_kind="memory", predicate="mentions",
+                   object_id=singleton.id, object_kind="entity"),
+            user_data=scope,
+        )
+        repo.create(f"Foreign Garden {index}", "foreign type", {**scope, "soul_id": "Other Garden"})
+    repo.create("Paper Cove", "Place", scope)
+    repo.create("Paper Marsh", "place", scope)
+    repo.create("Paper Club", "club", scope)
+    repo.create("Paper Guild", "club", scope)
+    repo.create("Paper Fern", "plant  group", scope)
+    repo.create("Paper Moss", "plant  group", scope)
+    repo.create("Paper Oak", "plant group", scope)
+    types = ["profile", "behavior", "knowledge", "social"]
+    service.memorize_config.memory_types = types
+    client = _RouterStub("<item></item>")
+    monkeypatch.setattr(service, "_select_chat_client", lambda *_a, **_kw: client)
+
+    async def route(*_args, **_kwargs):
+        return types, [{"title": "Garden", "summary": "A garden story.",
+                        "item": "A garden story.", "categories": [], "day": "2026-01-02"}]
+
+    async def no_persistence(state, _context):
+        state["response"] = {}
+        return state
+
+    monkeypatch.setattr(service, "_route_segment", route)
+    monkeypatch.setattr(service, "_memorize_categorize_items", no_persistence)
+    monkeypatch.setattr(service, "_memorize_dedupe_merge", no_persistence)
+    monkeypatch.setattr(service, "_memorize_persist_and_index", no_persistence)
+    monkeypatch.setattr(service, "_memorize_build_response", lambda state, _context: state)
+    raw = json.dumps([{"role": "user", "content": "A fictional garden story.",
+                       "received_at": "2026-01-02T10:00:00+00:00"}])
+    episode = {"text": raw, "message_indices": [0]}
+
+    async def extract():
+        if path == "batch":
+            await service.memorize_segments_batch(
+                modality="conversation", user=scope,
+                segments=[{"resource_url": "memory://type-hint", "raw_text": raw, "segment": episode}],
+            )
+        else:
+            await service._memorize_extract_items({
+                "store": service.database, "user": scope, "modality": "conversation",
+                "memory_types": types, "raw_text": raw, "episodes": [episode],
+                "resource_url": "memory://type-hint", "local_path": None,
+            }, {})
+
+    await extract()
+    hint = "Entity types you already use: club, Place, plant  group. Reuse one when it fits."
+    assert len(client.prompts) == 4
+    for prompt in client.prompts:
+        assert f"## Entities:\nCommon nameable things, not abstract qualities or themes or schemas.\n{hint}\n" in prompt
+
+    budget = estimate_prompt_tokens(client.prompts[0].replace(hint + "\n", ""))
+    assert estimate_prompt_tokens(client.prompts[0]) > budget
+    client.prompts.clear()
+    monkeypatch.setattr(service, "_memorize_input_budget", lambda *_: budget)
+    with pytest.raises(ValueError, match="Memorize profile prompt exceeds model input budget"):
+        await extract()
+    assert client.prompts == []
+
+    client.prompts.clear()
+    monkeypatch.setattr(service, "_memorize_input_budget", lambda *_: None)
+    for entity in repo.list_all(where=scope):
+        if entity.name in {"Paper Cove", "Paper Club", "Paper Fern"}:
+            repo.delete(entity.id, where=scope)
+    await extract()
+    assert len(client.prompts) == 4
+    assert all("Entity types you already use:" not in prompt for prompt in client.prompts)
 
 
 @pytest.mark.parametrize("raw, expected", [
