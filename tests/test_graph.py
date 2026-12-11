@@ -502,6 +502,35 @@ def test_graph_merge_entities_moves_references_and_preserves_alias_identity():
     assert same_name_place.id != canonical.id
 
 
+def test_cross_type_merge_preserves_exact_pairs_through_later_merges():
+    service = MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
+        user_config={"model": GraphScope},
+    )
+    repo = service.database.entity_repo
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    keep = repo.create("Paper Cove", "place", scope, properties={"aliases": ["Quiet Inlet"]})
+    duplicate = repo.create("Paper Cove", "city/location", scope, properties={"aliases": ["East Cove"]})
+    service.graph_preview_entity_merge(keep.id, duplicate.id, where=scope)
+    assert len(repo.list_all(scope)) == 2 and not repo.list_by_ids({keep.id}, scope)[0].properties.get("merged_name_types")
+    service.graph_merge_entities(keep.id, duplicate.id, where=scope)
+    assert repo.get_or_create("Paper Cove", "CITY/LOCATION", scope).id == keep.id
+    assert repo.get_or_create("East Cove", "city/location", scope).id == keep.id
+    assert repo.get_or_create("Quiet Inlet", "city/location", scope).id != keep.id
+
+    newer = repo.create("Bay One", "harbor", scope)
+    service.graph_merge_entities(newer.id, keep.id, where=scope)
+    assert repo.get_or_create("east cove", "City/Location", scope).id == newer.id
+    other_scope = {**scope, "soul_id": "OtherSoul"}
+    assert repo.get_or_create("East Cove", "city/location", other_scope).id != newer.id
+    service.graph_set_entity_ignored(newer.id, ignored=True, where=scope)
+    assert repo.get_or_create("East Cove", "city/location", scope).properties["ignored"] is True
+    repo.create("East Cove", "city/location", scope)
+    count = len(repo.list_all(scope))
+    assert repo.get_or_create("East Cove", "city/location", scope) is None
+    assert len(repo.list_all(scope)) == count
+
+
 def test_graph_merge_entities_blocks_inactive_relationship_without_writes():
     service = MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
@@ -685,14 +714,17 @@ def test_ignored_entity_is_preserved_but_suppressed_until_restore():
     assert service.graph_memory(f"memory:{fresh.id}", where=scope)["entity_ids"] == [f"entity:{entity.id}"]
 
 
-def test_memorize_does_not_add_mentions_to_ignored_entity():
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_memorize_skips_ignored_or_ambiguous_mentions(ambiguous):
     service = MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
         user_config={"model": GraphScope},
     )
     store = service._get_database()
     scope = {"user_id": "ignore_persist", "soul_id": "s"}
-    entity = store.entity_repo.create("Recurring Noise", "topic", scope, properties={"ignored": True})
+    entity = store.entity_repo.create("Recurring Noise", "topic", scope, properties={"ignored": not ambiguous})
+    if ambiguous:
+        store.entity_repo.create("Recurring Noise", "topic", scope)
     entry = SimpleNamespace(
         content="A memory that mentions recurring noise",
         confidence=0.8,
@@ -722,7 +754,9 @@ def test_memorize_does_not_add_mentions_to_ignored_entity():
     items = state["items"]
 
     assert len(items) == 1
-    assert store.entity_repo.get_or_create("Recurring Noise", "topic", scope).id == entity.id
+    match = store.entity_repo.get_or_create("Recurring Noise", "topic", scope)
+    assert (match is None) if ambiguous else (match.id == entity.id)
+    assert len(store.entity_repo.list_all(scope)) == (2 if ambiguous else 1)
     assert store.triple_repo.get_edges_from(items[0].id, "mentions", where=scope) == []
 
 

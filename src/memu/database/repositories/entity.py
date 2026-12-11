@@ -16,7 +16,9 @@ class EntityRepo(Protocol):
         entity_type: str,
         user_data: Mapping[str, Any] | None = None,
         session: Any | None = None,
-    ) -> Entity: ...
+    ) -> Entity | None:
+        """Resolve or create an entity; multiple matching identities leave the mention unassigned."""
+        ...
 
     def create(
         self,

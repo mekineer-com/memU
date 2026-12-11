@@ -183,7 +183,7 @@ def _persist_memory_items(
                     user_data=dict(user or {}),
                     session=session,
                 )
-                if entity_is_ignored(entity_record):
+                if entity_record is None or entity_is_ignored(entity_record):
                     continue
                 store.triple_repo.add(
                     Triple(

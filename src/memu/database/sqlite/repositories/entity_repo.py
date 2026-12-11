@@ -76,32 +76,28 @@ class SQLiteEntityRepo(SQLiteRepoBase, EntityRepo):
         entity_type: str,
         normalized: str,
         where: Mapping[str, Any],
-        create_scope: Mapping[str, Any],
         session: Any,
-    ) -> Entity:
-        stmt = select(self._entity_model).where(self._entity_model.normalized == normalized)
+    ) -> Entity | None:
+        stmt = select(self._entity_model)
         filters = self._build_filters(self._entity_model, where)
         if filters:
             stmt = stmt.where(*filters)
-        for row in session.exec(stmt).all():
-            if row.entity_type.casefold() == entity_type.casefold():
-                return self._row_to_entity(row)
-
-        # ponytail: aliases live in JSON, so rare name misses scan one soul's entities.
-        alias_matches = []
-        alias_stmt = select(self._entity_model)
-        if filters:
-            alias_stmt = alias_stmt.where(*filters)
-        for candidate in session.exec(alias_stmt).all():
-            if candidate.entity_type.casefold() != entity_type.casefold():
+        label = entity_type.casefold()
+        pair = [normalized, label]
+        match = None
+        for row in session.exec(stmt):
+            props = row.properties or {}
+            aliases = props.get("aliases", [])
+            ordinary = row.entity_type.casefold() == label and (row.normalized == normalized or (
+                isinstance(aliases, list) and any(normalize_entity_name(str(a or "")) == normalized for a in aliases)
+            ))
+            if not ordinary and pair not in props.get("merged_name_types", []):
                 continue
-            aliases = (candidate.properties or {}).get("aliases", [])
-            if isinstance(aliases, list) and any(
-                normalize_entity_name(str(alias or "")) == normalized for alias in aliases
-            ):
-                alias_matches.append(candidate)
-        if len(alias_matches) == 1:
-            return self._row_to_entity(alias_matches[0])
+            if match is not None:
+                return None
+            match = row
+        if match is not None:
+            return self._row_to_entity(match)
 
         now = self._now()
         row = self._entity_model(
@@ -111,7 +107,7 @@ class SQLiteEntityRepo(SQLiteRepoBase, EntityRepo):
             properties={},
             created_at=now,
             updated_at=now,
-            **create_scope,
+            **where,
         )
         session.add(row)
         session.flush()
@@ -124,10 +120,9 @@ class SQLiteEntityRepo(SQLiteRepoBase, EntityRepo):
         entity_type: str,
         user_data: Mapping[str, Any] | None = None,
         session: Any | None = None,
-    ) -> Entity:
+    ) -> Entity | None:
         normalized = normalize_entity_name(name)
-        where = dict(user_data or {})
-        create_scope = {k: v for k, v in where.items() if k in self._scope_fields and v is not None}
+        where = self._require_scope(user_data)
         if session is None:
             with self._sessions.session() as db_session:
                 entity = self.get_or_create(name, entity_type, where, session=db_session)
@@ -140,7 +135,6 @@ class SQLiteEntityRepo(SQLiteRepoBase, EntityRepo):
                 entity_type=entity_type,
                 normalized=normalized,
                 where=where,
-                create_scope=create_scope,
                 session=session,
             )
 

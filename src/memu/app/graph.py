@@ -779,7 +779,7 @@ class GraphMixin:
         if canonical_props.get("ignored") != duplicate_props.get("ignored"):
             conflicts.append("Ignore states differ")
 
-        known = ENTITY_PROPERTY_KEYS | {"deleted_at"}
+        known = ENTITY_PROPERTY_KEYS | {"deleted_at", "merged_name_types"}
         for key in (set(canonical_props) | set(duplicate_props)) - known:
             if key in duplicate_props and (
                 key not in canonical_props or canonical_props[key] != duplicate_props[key]
@@ -805,7 +805,14 @@ class GraphMixin:
             if overlap:
                 conflicts.append(f"Source reference belongs to another entity: {sorted(overlap)[0]}")
 
-        updates: dict[str, Any] = {"source_refs": source_refs}
+        # A confirmed label belongs to a particular name, not every alias of the keeper.
+        pairs = {
+            (name, label) for props in (canonical_props, duplicate_props)
+            for name, label in props.get("merged_name_types", [])
+        }
+        pairs.update((normalize_entity_name(name), duplicate.entity_type.casefold())
+                     for name in [duplicate.name, *(duplicate_props.get("aliases") or [])])
+        updates: dict[str, Any] = {"source_refs": source_refs, "merged_name_types": sorted(pairs)}
         relationship = canonical if canonical_rel else duplicate if duplicate_rel else None
         if relationship is not None:
             updates["origin"] = "user_declared"
