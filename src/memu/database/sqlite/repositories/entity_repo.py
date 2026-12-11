@@ -238,6 +238,11 @@ class SQLiteEntityRepo(SQLiteRepoBase, EntityRepo):
             properties.update(property_updates or {})
             for key in property_removals or set():
                 properties.pop(key, None)
+            if aliases is not None and properties.get("merged_name_types"):
+                current_names = {next_normalized, *(normalize_entity_name(alias) for alias in clean_aliases)}
+                properties["merged_name_types"] = [
+                    pair for pair in properties["merged_name_types"] if pair[0] in current_names
+                ]
 
             next_type = entity_type if entity_type is not None else row.entity_type
             if (

@@ -533,6 +533,11 @@ def test_cross_type_merge_preserves_exact_pairs_through_later_merges():
     repo.update(keeper.id, where=scope, aliases=[a for a in keeper.properties["aliases"] if a != "East Cove"])
     assert repo.get_or_create("East Cove", "city/location", scope).id == east.id
     assert repo.get_or_create("Paper Cove", "city/location", scope).id == keeper.id
+    district = repo.create("East Cove", "district", scope)
+    service.graph_set_entity_ignored(keeper.id, ignored=False, where=scope)
+    service.graph_merge_entities(district.id, keeper.id, where=scope)
+    assert repo.get_or_create("East Cove", "city/location", scope).id == east.id
+    assert repo.get_or_create("Paper Cove", "city/location", scope).id == district.id
 
 
 def test_primary_name_matching_with_empty_or_null_properties():
