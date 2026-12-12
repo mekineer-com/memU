@@ -115,7 +115,6 @@ def test_projection_combines_stage_words_and_bytes_before_maximum(threshold, cus
         soul_name="Fictional Soul") == expected
     assert (settings.model_dump(), [row.model_dump() for row in categories], messages) == original
     assert engine.segment_helpers._estimate_text_tokens(content) == 4
-    assert engine.memory_type_target_items(threshold) == f"up to {max(1, math.ceil(1.2 * threshold / 1000))}"
     if threshold == 4:
         assert expected == max(estimate_prompt_tokens("\n" + engine.render_router_prompt(
             sample, settings.memory_types, guide, "", "Fictional narrative")),

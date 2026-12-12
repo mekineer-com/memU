@@ -74,7 +74,7 @@ def memory_type_target_items(min_chunk_tokens: int) -> str:
         min_chunk_tokens = int(min_chunk_tokens or 4000)
     except (TypeError, ValueError, OverflowError):
         min_chunk_tokens = 4000
-    target = max(1, math.ceil(1.2 * (max(0, min_chunk_tokens) / 1000)))
+    target = max(1, math.ceil(0.4 * (max(0, min_chunk_tokens) / 1000)))
     return f"up to {target}"
 
 

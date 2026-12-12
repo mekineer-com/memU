@@ -39,24 +39,13 @@ def test_build_memory_type_prompt_injects_soul_context_for_activated_types(memor
     assert "{soul_context}" not in prompt
 
 
-def test_memory_type_target_items_uses_min_chunk_tokens() -> None:
+@pytest.mark.parametrize("threshold,target", [(3000, 2), (4000, 2), (8000, 4), (16000, 7)])
+def test_memory_type_target_items_uses_min_chunk_tokens(threshold: int, target: int) -> None:
     service = MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
-        memorize_config={"min_chunk_tokens": 4000},
+        memorize_config={"min_chunk_tokens": threshold},
     )
-    assert service._memory_type_target_items() == "up to 5"
-
-    service = MemoryService(
-        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
-        memorize_config={"min_chunk_tokens": 8000},
-    )
-    assert service._memory_type_target_items() == "up to 10"
-
-    service = MemoryService(
-        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
-        memorize_config={"min_chunk_tokens": 3000},
-    )
-    assert service._memory_type_target_items() == "up to 4"
+    assert service._memory_type_target_items() == f"up to {target}"
 
 
 @pytest.mark.parametrize("memory_type", ["knowledge", "behavior"])
