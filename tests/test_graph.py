@@ -1868,6 +1868,39 @@ def test_reclassify_profile_preserves_source_and_links():
     )
     with pytest.raises(ValueError, match="only ordinary"):
         asyncio.run(service.graph_update_memory_summary(special.id, memory_type="knowledge", where=scope))
+    with pytest.raises(ValueError, match="source edits"):
+        asyncio.run(service.graph_update_memory_summary(special.id, source_role="user", where=scope))
+
+
+def test_corrected_speaker_follows_merge_and_lost_target_cancels_combined_edit():
+    service = MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
+        user_config={"model": GraphScope},
+    )
+    store = service._get_database()
+    scope = {"user_id": "reader", "soul_id": "s"}
+    item = store.memory_item_repo.create_item(
+        memory_type="knowledge", summary="A harbor fact", embedding=[0.1], user_data=scope,
+    )
+    guest = store.entity_repo.create("Guest", "person", scope)
+    keeper = store.entity_repo.create("Guest Alias", "person", scope)
+    source = f"entity:{guest.id}"
+    named = asyncio.run(service.graph_update_memory_summary(
+        item.id, source_role="entity", source_entity_id=source, where=scope,
+    ))
+    pending = service.graph_list_pending(where=scope)["items"][0]
+    assert pending["speaker_label"] == "Guest" and pending["source_role"] == "entity"
+    with pytest.raises(EntityActionConflictError, match="Speaker memories"):
+        service.graph_delete_entity(guest.id, where=scope)
+    service.graph_merge_entities(keeper.id, guest.id, where=scope)
+    merged = service.graph_memory(item.id, where=scope)
+    assert merged["updated_at"] != named["updated_at"]
+    assert merged["speaker_id"] == f"entity:{keeper.id}" and merged["speaker_label"] == "Guest"
+    with pytest.raises(ValueError, match="missing or ignored"):
+        asyncio.run(service.graph_update_memory_summary(
+            item.id, source_role="peer", source_entity_id=source, memory_type="social", approved=True, where=scope,
+        ))
+    assert service.graph_memory(item.id, where=scope) == merged
 
 
 def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, tmp_path):

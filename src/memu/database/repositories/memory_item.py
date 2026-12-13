@@ -133,11 +133,13 @@ class MemoryItemRepo(Protocol):
         summary: str | None,
         embedding: list[float] | None,
         memory_type: MemoryType | None = None,
+        attribution: tuple[str | None, str | None, str | None] | None = None,
         happened_at: datetime | None | EllipsisType = ...,
         where: Mapping[str, Any] | None = None,
         edited_by: str | None = None,
         approved: bool = False,
         expected_summary: str | None = None,
+        session: Any | None = None,
     ) -> MemoryItem: ...
 
     def vector_search_items(

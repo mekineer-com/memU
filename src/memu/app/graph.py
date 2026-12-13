@@ -27,6 +27,14 @@ ChatMemoryType = Literal["profile", "behavior", "social", "knowledge", "episode"
 ChatMemorySourceRole = Literal["soul", "user", "peer", "entity", "environment"]
 
 
+def _scoped_speaker(role: str | None, scope: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    if role in {"user", "soul"}:
+        name = str(scope.get(f"{role}_id") or "").strip()
+        if name:
+            return _normalize_speaker_slug(role, name), name
+    return None, None
+
+
 def _memory_timestamp(day: date | None) -> datetime | None:
     if day is None:
         return None
@@ -1375,6 +1383,8 @@ class GraphMixin:
         *,
         summary: str | None = None,
         memory_type: ChatMemoryType | None = None,
+        source_role: ChatMemorySourceRole | None | EllipsisType = ...,
+        source_entity_id: str | None = None,
         day: date | None | EllipsisType = ...,
         where: Mapping[str, Any] | None = None,
         edited_by: str | None = None,
@@ -1403,25 +1413,48 @@ class GraphMixin:
             memory_type not in get_args(ChatMemoryType) or current.memory_type not in get_args(ChatMemoryType)
         ):
             raise ValueError("only ordinary memory types can be changed")
+        if source_entity_id is not None:
+            if source_role not in ("peer", "entity") or not source_entity_id.startswith("entity:"):
+                raise ValueError("source_entity_id requires a peer or entity role and an exact entity: ID")
+        if source_role is not ...:
+            if current.memory_type not in get_args(ChatMemoryType):
+                raise ValueError("this memory type does not support source edits")
+            if source_role is not None and source_role not in get_args(ChatMemorySourceRole):
+                raise ValueError("invalid source_role")
         summary = (current.summary if summary is None else summary).strip()
         wording_changed = summary != current.summary.strip()
-        if not wording_changed and day is ... and memory_type is None:
+        if not wording_changed and day is ... and memory_type is None and source_role is ...:
             if approved:
                 store.memory_item_repo.approve_item(raw_id, where=where, expected_summary=expected_summary)
             return self.graph_memory(f"memory:{raw_id}", where=where)
 
         embedding = (await self._select_embedding_client(None).embed([summary]))[0] if wording_changed else None
-        store.memory_item_repo.update_summary_with_history(
-            item_id=raw_id,
-            summary=summary if wording_changed else None,
-            memory_type=memory_type,
-            embedding=embedding,
-            happened_at=happened_at,
-            where=where,
-            edited_by=edited_by,
-            approved=approved,
-            expected_summary=expected_summary,
-        )
+        with store._sessions.session() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            attribution = None
+            if source_role is not ...:
+                scope = self._entity_scope(where or {})
+                speaker_id, label = _scoped_speaker(source_role, scope)
+                if source_entity_id is not None:
+                    entities = store.entity_repo.list_by_ids({source_entity_id.removeprefix("entity:")}, scope, session=session)
+                    if not entities or entity_is_ignored(entities[0]):
+                        raise ValueError("source entity is missing or ignored")
+                    speaker_id, label = source_entity_id, entities[0].name
+                attribution = (source_role, speaker_id, label)
+            store.memory_item_repo.update_summary_with_history(
+                item_id=raw_id,
+                summary=summary if wording_changed else None,
+                memory_type=memory_type,
+                attribution=attribution,
+                embedding=embedding,
+                happened_at=happened_at,
+                where=where,
+                edited_by=edited_by,
+                approved=approved,
+                expected_summary=expected_summary,
+                session=session,
+            )
+            session.commit()
         return self.graph_memory(f"memory:{raw_id}", where=where)
 
     async def graph_create_manual_memory(
@@ -1465,11 +1498,7 @@ class GraphMixin:
 
         store = self._get_database()
         scope = dict(where or {})
-        speaker_id = None
-        if source_role in {"user", "soul"}:
-            scoped_name = str(scope.get(f"{source_role}_id") or "").strip()
-            if scoped_name:
-                speaker_id = _normalize_speaker_slug(source_role, scoped_name)
+        speaker_id, _ = _scoped_speaker(source_role, scope)
         embedding_client = self._select_embedding_client(None)
         await self.ensure_dossier_anchors(scope, embedding_client=embedding_client)
         embedding = (await embedding_client.embed([text]))[0]
@@ -1644,6 +1673,7 @@ class GraphMixin:
                 category_ids=category_ids_by_item.get(item.id, []),
                 dossier_usages=dossier_usages.get(item.id, []),
             )
+            node.update(source_role=item.source_role, speaker_label=item.speaker_label)
             if item.id in previous_summaries:
                 node["previous_summary"] = previous_summaries[item.id]
             cluster_info = clusters.get(item.id, {})

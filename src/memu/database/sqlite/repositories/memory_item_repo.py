@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from types import EllipsisType
 from typing import Any
@@ -953,15 +954,19 @@ WHERE version = 1 AND model IN ({placeholders})
         summary: str | None,
         embedding: list[float] | None,
         memory_type: MemoryType | None = None,
+        attribution: tuple[str | None, str | None, str | None] | None = None,
         happened_at: datetime | None | EllipsisType = ...,
         where: Mapping[str, Any] | None = None,
         edited_by: str | None = None,
         approved: bool = False,
         expected_summary: str | None = None,
+        session: Any | None = None,
     ) -> MemoryItem:
-        """Save type, day and wording together. Only wording changes need history."""
-        with self._sessions.session() as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+        """None preserves attribution; a supplied triple replaces it, including nulls."""
+        own_session = session is None
+        with (self._sessions.session() if own_session else nullcontext(session)) as session:
+            if own_session:
+                session.execute(text("BEGIN IMMEDIATE"))
             filters = [self._memory_item_model.id == item_id, *self._build_filters(self._memory_item_model, where)]
             active_filter = self._active_item_filter(self._memory_item_model, include_superseded=False)
             if active_filter is not None:
@@ -977,6 +982,8 @@ WHERE version = 1 AND model IN ({placeholders})
                 row.happened_at = happened_at
             if memory_type is not None:
                 row.memory_type = memory_type
+            if attribution is not None:
+                row.source_role, row.speaker_id, row.speaker_label = attribution
             if summary is not None:
                 if embedding is None:
                     raise ValueError("a wording change requires an embedding")
@@ -1023,7 +1030,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
                     .values(updated_at=row.updated_at)
                 )
             item = self._to_memory_item(row)
-            session.commit()
+            if own_session:
+                session.commit()
             return item
 
     # ── FTS5 helpers ──────────────────────────────────────────────────
