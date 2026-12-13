@@ -4,7 +4,7 @@ import json
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from typing import Any, cast
 from xml.etree.ElementTree import Element
 
@@ -214,19 +214,10 @@ def file_category_proposals(
     if missing:
         raise KeyError(f"Memory items not found in scope: {sorted(missing)}")
 
-    prepared: list[tuple[MemoryItem, list[str], list[tuple[str, str]], str | None]] = []
-    for item, known, unknown in validated:
-        saved = persisted[item.id]
-        memory_day = str(saved.extra.get("memory_date") or "").strip() or None
-        if memory_day is None and saved.happened_at is not None:
-            memory_day = saved.happened_at.date().isoformat()
-        if memory_day is not None:
-            memory_day = date.fromisoformat(memory_day).isoformat()
-        prepared.append((saved, known, unknown, memory_day))
-
     relations: list[Any] = []
     candidates: list[Any] = []
-    for saved, known, unknown, memory_day in prepared:
+    for item, known, unknown in validated:
+        saved = persisted[item.id]
         for normalized in known:
             relations.append(
                 store.category_item_repo.link_item_category(
@@ -243,7 +234,6 @@ def file_category_proposals(
                     item_id=saved.id,
                     where=scope,
                     segment_id=saved.segment_id,
-                    memory_day=memory_day,
                     session=session,
                 )
             )
@@ -428,9 +418,7 @@ def _render_dynamic_category_review_bundle(bundle: Mapping[str, Any]) -> tuple[s
             if candidate_id not in expected_ids or not isinstance(proposed_name, str) or not proposed_name.strip():
                 raise ValueError(f"Memory {item.id} contains an invalid dossier candidate")
             rendered_ids.append(candidate_id)
-            day = getattr(candidate, "memory_day", None)
-            suffix = f" | day={day}" if isinstance(day, str) and day else ""
-            lines.append(f"- candidate_id={candidate_id} | label={proposed_name.strip()}{suffix}")
+            lines.append(f"- candidate_id={candidate_id} | label={proposed_name.strip()}")
         memory_blocks.append("\n".join(lines))
     if len(rendered_ids) != len(set(rendered_ids)) or set(rendered_ids) != expected_ids:
         raise ValueError("Review bundle candidate rows do not match candidate IDs")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
+from types import EllipsisType
 from typing import Any, Protocol, runtime_checkable
 
 from memu.database.models import MemoryItem, MemoryType
@@ -129,8 +130,9 @@ class MemoryItemRepo(Protocol):
         self,
         *,
         item_id: str,
-        summary: str,
-        embedding: list[float],
+        summary: str | None,
+        embedding: list[float] | None,
+        happened_at: datetime | None | EllipsisType = ...,
         where: Mapping[str, Any] | None = None,
         edited_by: str | None = None,
         approved: bool = False,

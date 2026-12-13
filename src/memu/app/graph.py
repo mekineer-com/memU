@@ -6,7 +6,8 @@ import re
 from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 from time import perf_counter
-from typing import Any, Literal
+from types import EllipsisType
+from typing import Any, Literal, get_args
 
 import numpy as np
 from sqlalchemy import bindparam, text
@@ -24,6 +25,18 @@ logger = logging.getLogger(__name__)
 
 ChatMemoryType = Literal["profile", "behavior", "social", "knowledge", "episode"]
 ChatMemorySourceRole = Literal["soul", "user", "peer", "entity", "environment"]
+
+
+def _memory_timestamp(day: date | None) -> datetime | None:
+    if day is None:
+        return None
+    happened_at = datetime.combine(day, time.min)
+    # SQLite rereads interpret event times in local time.
+    try:
+        happened_at.astimezone()
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError("day cannot be represented in local time") from exc
+    return happened_at
 
 
 def _normalize_search_memory_ref(value: str) -> int | None:
@@ -1359,7 +1372,8 @@ class GraphMixin:
         self,
         item_id: str,
         *,
-        summary: str,
+        summary: str | None = None,
+        day: date | None | EllipsisType = ...,
         where: Mapping[str, Any] | None = None,
         edited_by: str | None = None,
         approved: bool = False,
@@ -1372,8 +1386,7 @@ class GraphMixin:
         if kind != "memory" or not raw_id:
             raise ValueError("only memory summaries are editable")
 
-        summary = str(summary or "").strip()
-        if not summary:
+        if summary is not None and not summary.strip():
             raise ValueError("summary is required")
 
         current = store.memory_item_repo.list_items_by_ids({raw_id}, where=where).get(raw_id)
@@ -1381,16 +1394,22 @@ class GraphMixin:
             return None
         if expected_summary is not None and current.summary != expected_summary:
             raise ValueError("summary_snapshot_stale")
-        if current.summary.strip() == summary:
+        happened_at = ... if day is ... else _memory_timestamp(day)
+        if day is not ... and current.memory_type not in get_args(ChatMemoryType):
+            raise ValueError("this memory type does not support date edits")
+        summary = (current.summary if summary is None else summary).strip()
+        wording_changed = summary != current.summary.strip()
+        if not wording_changed and day is ...:
             if approved:
                 store.memory_item_repo.approve_item(raw_id, where=where, expected_summary=expected_summary)
             return self.graph_memory(f"memory:{raw_id}", where=where)
 
-        embedding = (await self._select_embedding_client(None).embed([summary]))[0]
+        embedding = (await self._select_embedding_client(None).embed([summary]))[0] if wording_changed else None
         store.memory_item_repo.update_summary_with_history(
             item_id=raw_id,
-            summary=summary,
+            summary=summary if wording_changed else None,
             embedding=embedding,
+            happened_at=happened_at,
             where=where,
             edited_by=edited_by,
             approved=approved,
@@ -1403,9 +1422,11 @@ class GraphMixin:
         text: str,
         *,
         where: Mapping[str, Any] | None = None,
+        day: date | None = None,
     ) -> dict[str, Any]:
         return await self._graph_create_memory(
             text, where=where, memory_type="knowledge", source_role="user", approve=True,
+            happened_at=_memory_timestamp(day),
         )
 
     async def graph_create_chat_memory(
@@ -1417,19 +1438,9 @@ class GraphMixin:
         source_role: ChatMemorySourceRole | None = None,
         day: date | None = None,
     ) -> dict[str, Any]:
-        happened_at = None
-        if day is not None:
-            if memory_type != "episode":
-                raise ValueError("day is only allowed for episode memories")
-            happened_at = datetime.combine(day, time.min)
-            # SQLite rereads interpret event times in local time.
-            try:
-                happened_at.astimezone()
-            except (ValueError, OverflowError, OSError) as exc:
-                raise ValueError("day cannot be represented in local time") from exc
         return await self._graph_create_memory(
             text, where=dossier_scope(where), memory_type=memory_type, source_role=source_role, approve=False,
-            happened_at=happened_at,
+            happened_at=_memory_timestamp(day),
         )
 
     async def _graph_create_memory(

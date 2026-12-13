@@ -660,6 +660,7 @@ async def test_dynamic_category_review_generation_is_strict_and_bundle_bound(tmp
         "kind": "lore",
     }
     assert all(candidate.id in client.calls[0][0] for candidate in candidates)
+    assert " | day=" not in client.calls[0][0]
     assert "[M1]" in client.calls[0][0] and "[M2]" in client.calls[0][0]
     assert "I find wonder in little rituals." in client.calls[0][0]
     assert "[M999]" not in client.calls[0][0]

@@ -1878,9 +1878,20 @@ def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, t
 
     service._select_embedding_client = lambda _ctx: _Embedder()  # type: ignore[method-assign]
 
+    dated = asyncio.run(service.graph_update_memory_summary(
+        item.id, day=datetime(2024, 2, 29).date(), where=scope, expected_summary=item.summary,
+    ))
+    assert dated["happened_at"][:10] == "2024-02-29"
+    assert dated["dossier_usages"][0]["cited"] and dated["memory_ref"] == item.memory_ref
+    assert store.memory_item_repo.get_item(item.id).embedding == pytest.approx([0.1])
+    assert service.list_due_dossiers(scope) == []
+    with store._sessions.engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM memory_item_edit_history").scalar() == 0
+
     updated = asyncio.run(
         service.graph_update_memory_summary(f"memory:{item.id}", summary=" new summary ", where=scope)
     )
+    assert updated["happened_at"] == dated["happened_at"]
 
     saved = store.memory_item_repo.get_item(item.id)
     assert updated["summary"] == "new summary"

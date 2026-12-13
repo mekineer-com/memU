@@ -7,6 +7,7 @@ import logging
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from types import EllipsisType
 from typing import Any
 
 from sqlalchemy import case, func, or_, text
@@ -949,14 +950,15 @@ WHERE version = 1 AND model IN ({placeholders})
         self,
         *,
         item_id: str,
-        summary: str,
-        embedding: list[float],
+        summary: str | None,
+        embedding: list[float] | None,
+        happened_at: datetime | None | EllipsisType = ...,
         where: Mapping[str, Any] | None = None,
         edited_by: str | None = None,
         approved: bool = False,
         expected_summary: str | None = None,
     ) -> MemoryItem:
-        """Insert edit history and update the item in one transaction."""
+        """Save the day and wording together. Only wording changes need history."""
         with self._sessions.session() as session:
             session.execute(text("BEGIN IMMEDIATE"))
             filters = [self._memory_item_model.id == item_id, *self._build_filters(self._memory_item_model, where)]
@@ -970,43 +972,49 @@ WHERE version = 1 AND model IN ({placeholders})
             if expected_summary is not None and row.summary != expected_summary:
                 raise ValueError("summary_snapshot_stale")
 
-            conn = session.connection()
-            conn.exec_driver_sql(
-                """
+            if happened_at is not ...:
+                row.happened_at = happened_at
+            if summary is not None:
+                if embedding is None:
+                    raise ValueError("a wording change requires an embedding")
+                conn = session.connection()
+                conn.exec_driver_sql(
+                    """
 INSERT INTO memory_item_edit_history
     (id, memory_item_id, summary_before, summary_after, embedding_before, edited_by, scope_json)
 VALUES (?, ?, ?, ?, ?, ?, ?)
 """,
-                (
-                    str(uuid.uuid4()),
-                    item_id,
-                    row.summary,
-                    summary,
-                    self._get_row_embedding(row),
-                    edited_by,
-                    json.dumps(dict(where or {}), sort_keys=True),
-                ),
-            )
-            row.summary = summary
-            self._set_row_embedding(row, embedding, session=session)
+                    (
+                        str(uuid.uuid4()),
+                        item_id,
+                        row.summary,
+                        summary,
+                        self._get_row_embedding(row),
+                        edited_by,
+                        json.dumps(dict(where or {}), sort_keys=True),
+                    ),
+                )
+                row.summary = summary
+                self._set_row_embedding(row, embedding, session=session)
             # Human edit (approved=True): "Save + approve" stamps a pending item once;
             # an already-approved item just saves. Soul edits require re-approval.
             if approved:
                 if row.approved_at is None:
                     row.approved_at = self._now()
-            else:
+            elif summary is not None:
                 row.approved_at = None
             row.updated_at = self._now()
             session.add(row)
             session.flush()
             session.refresh(row)
-            self._fts_upsert(session, item_id, row.summary, row.memory_type)
-            memberships = self._sqla_models.CategoryItem
-            session.exec(
-                update(memberships)
-                .where(memberships.item_id == item_id)
-                .values(updated_at=row.updated_at)
-            )
+            if summary is not None:
+                self._fts_upsert(session, item_id, row.summary, row.memory_type)
+                memberships = self._sqla_models.CategoryItem
+                session.exec(
+                    update(memberships)
+                    .where(memberships.item_id == item_id)
+                    .values(updated_at=row.updated_at)
+                )
             item = self._to_memory_item(row)
             session.commit()
             return item
