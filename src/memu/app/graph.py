@@ -427,6 +427,7 @@ class GraphMixin:
             entity_pairs=[(entity_id, name) for entity_id, name, ignored in mentions if not ignored],
             dossier_usages=dossier_usages,
         )
+        node.update(source_role=item.source_role, speaker_id=item.speaker_id, speaker_label=item.speaker_label)
         if include_ignored_mentions:
             ignored_mentions = [
                 {"id": entity_id, "name": name} for entity_id, name, ignored in mentions if ignored
@@ -1373,6 +1374,7 @@ class GraphMixin:
         item_id: str,
         *,
         summary: str | None = None,
+        memory_type: ChatMemoryType | None = None,
         day: date | None | EllipsisType = ...,
         where: Mapping[str, Any] | None = None,
         edited_by: str | None = None,
@@ -1397,9 +1399,13 @@ class GraphMixin:
         happened_at = ... if day is ... else _memory_timestamp(day)
         if day is not ... and current.memory_type not in get_args(ChatMemoryType):
             raise ValueError("this memory type does not support date edits")
+        if memory_type is not None and (
+            memory_type not in get_args(ChatMemoryType) or current.memory_type not in get_args(ChatMemoryType)
+        ):
+            raise ValueError("only ordinary memory types can be changed")
         summary = (current.summary if summary is None else summary).strip()
         wording_changed = summary != current.summary.strip()
-        if not wording_changed and day is ...:
+        if not wording_changed and day is ... and memory_type is None:
             if approved:
                 store.memory_item_repo.approve_item(raw_id, where=where, expected_summary=expected_summary)
             return self.graph_memory(f"memory:{raw_id}", where=where)
@@ -1408,6 +1414,7 @@ class GraphMixin:
         store.memory_item_repo.update_summary_with_history(
             item_id=raw_id,
             summary=summary if wording_changed else None,
+            memory_type=memory_type,
             embedding=embedding,
             happened_at=happened_at,
             where=where,

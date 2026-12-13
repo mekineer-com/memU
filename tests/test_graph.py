@@ -185,6 +185,9 @@ def _item(id, summary, when):
         summary=summary,
         memory_type="episode",
         happened_at=when,
+        source_role=None,
+        speaker_id=None,
+        speaker_label=None,
         created_at=when,
         updated_at=when,
         memory_ref=None,
@@ -1841,6 +1844,32 @@ def test_graph_search_semantic_includes_categories():
     assert [node["id"] for node in out["nodes"]] == ["category:c1"]
 
 
+def test_reclassify_profile_preserves_source_and_links():
+    service = MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
+        user_config={"model": GraphScope},
+    )
+    store = service._get_database()
+    scope = {"user_id": "reader", "soul_id": "s"}
+    item = store.memory_item_repo.create_item(
+        memory_type="profile", summary="The atlas describes a harbor.", embedding=[0.1], user_data=scope,
+        source_role="user", speaker_id="user:reader", speaker_label="Reader", source_message_ids=[4],
+    )
+    entity = store.entity_repo.create("Harbor", "place", scope)
+    service.graph_attach_entity(item.id, entity.id, where=scope)
+    before = service.graph_memory(item.id, where=scope)
+    after = asyncio.run(service.graph_update_memory_summary(item.id, memory_type="knowledge", where=scope))
+    assert after["memory_type"] == "knowledge"
+    assert after == {**before, "updated_at": after["updated_at"], "memory_type": "knowledge"}
+    assert after["speaker_label"] == "Reader" and after["entity_ids"] == [f"entity:{entity.id}"]
+    assert store.memory_item_repo.get_item(item.id).source_message_ids == [4]
+    special = store.memory_item_repo.create_item(
+        memory_type="reflection", summary="A reflection", embedding=[0.1], user_data=scope,
+    )
+    with pytest.raises(ValueError, match="only ordinary"):
+        asyncio.run(service.graph_update_memory_summary(special.id, memory_type="knowledge", where=scope))
+
+
 def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, tmp_path):
     monkeypatch.setattr(category_summary_journal, "JOURNAL_DIR", tmp_path)
     service = MemoryService(
@@ -1855,6 +1884,7 @@ def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, t
         embedding=[0.1],
         user_data=scope,
         segment_id="old-segment",
+        extra={"episode_summary": "Original reflection text", "episode_item_title": "Routine"},
     )
     dossier = store.memory_category_repo.get_or_create_category(
         name="Routine", description="A routine",
@@ -1888,13 +1918,22 @@ def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, t
     with store._sessions.engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT count(*) FROM memory_item_edit_history").scalar() == 0
 
+    retyped = asyncio.run(service.graph_update_memory_summary(item.id, memory_type="knowledge", where=scope))
+    assert retyped["memory_type"] == "knowledge"
+    assert retyped["dossier_usages"] == dated["dossier_usages"]
+    assert service.list_due_dossiers(scope) == []
+    assert store.memory_item_repo.get_item(item.id).extra["episode_summary"] == "Original reflection text"
+    with store._sessions.engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT memory_type FROM memory_items_fts WHERE item_id=?", (item.id,)).scalar() == "knowledge"
+
     updated = asyncio.run(
         service.graph_update_memory_summary(f"memory:{item.id}", summary=" new summary ", where=scope)
     )
     assert updated["happened_at"] == dated["happened_at"]
-
     saved = store.memory_item_repo.get_item(item.id)
     assert updated["summary"] == "new summary"
+    assert "episode_summary" not in saved.extra
+    assert saved.extra["episode_item_title"] == "Routine"
     assert saved.summary == "new summary"
     assert saved.embedding == pytest.approx([0.9, 0.8])
     assert [row.id for row in service.list_due_dossiers(scope)] == [dossier.id]
@@ -1916,6 +1955,8 @@ def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, t
         ).fetchone()
     assert row == ("old summary", "new summary", '{"soul_id": "s", "user_id": "graph_edit"}')
     service._select_embedding_client = lambda _ctx: pytest.fail("unchanged text must not embed")
+    asyncio.run(service.graph_update_memory_summary(item.id, memory_type="episode", where=scope))
+    assert "episode_summary" not in store.memory_item_repo.get_item(item.id).extra
     asyncio.run(service.graph_update_memory_summary(item.id, summary="new summary", where=scope, approved=True))
     assert store.category_item_repo.list_relations({**scope, "item_id": item.id})[0] == corrected_relation
     assert list(tmp_path.iterdir()) == []

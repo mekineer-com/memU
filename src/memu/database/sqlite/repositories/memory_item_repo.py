@@ -952,13 +952,14 @@ WHERE version = 1 AND model IN ({placeholders})
         item_id: str,
         summary: str | None,
         embedding: list[float] | None,
+        memory_type: MemoryType | None = None,
         happened_at: datetime | None | EllipsisType = ...,
         where: Mapping[str, Any] | None = None,
         edited_by: str | None = None,
         approved: bool = False,
         expected_summary: str | None = None,
     ) -> MemoryItem:
-        """Save the day and wording together. Only wording changes need history."""
+        """Save type, day and wording together. Only wording changes need history."""
         with self._sessions.session() as session:
             session.execute(text("BEGIN IMMEDIATE"))
             filters = [self._memory_item_model.id == item_id, *self._build_filters(self._memory_item_model, where)]
@@ -974,6 +975,8 @@ WHERE version = 1 AND model IN ({placeholders})
 
             if happened_at is not ...:
                 row.happened_at = happened_at
+            if memory_type is not None:
+                row.memory_type = memory_type
             if summary is not None:
                 if embedding is None:
                     raise ValueError("a wording change requires an embedding")
@@ -995,6 +998,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
                     ),
                 )
                 row.summary = summary
+                # Reflection prefers this extracted paragraph over the corrected text.
+                if row.extra and "episode_summary" in row.extra:
+                    row.extra = {key: value for key, value in row.extra.items() if key != "episode_summary"}
                 self._set_row_embedding(row, embedding, session=session)
             # Human edit (approved=True): "Save + approve" stamps a pending item once;
             # an already-approved item just saves. Soul edits require re-approval.
@@ -1007,8 +1013,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
             session.add(row)
             session.flush()
             session.refresh(row)
-            if summary is not None:
+            if summary is not None or memory_type is not None:
                 self._fts_upsert(session, item_id, row.summary, row.memory_type)
+            if summary is not None:
                 memberships = self._sqla_models.CategoryItem
                 session.exec(
                     update(memberships)

@@ -132,6 +132,7 @@ class MemoryItemRepo(Protocol):
         item_id: str,
         summary: str | None,
         embedding: list[float] | None,
+        memory_type: MemoryType | None = None,
         happened_at: datetime | None | EllipsisType = ...,
         where: Mapping[str, Any] | None = None,
         edited_by: str | None = None,
