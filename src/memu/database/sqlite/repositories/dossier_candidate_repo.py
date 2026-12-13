@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -35,7 +35,6 @@ class SQLiteDossierCandidateRepo(SQLiteRepoBase, DossierCandidateRepo):
             normalized_name=row.normalized_name,
             item_id=row.item_id,
             segment_id=row.segment_id,
-            memory_day=row.memory_day,
             resolved_category_id=row.resolved_category_id,
             resolved_at=row.resolved_at,
             last_considered_at=row.last_considered_at,
@@ -50,7 +49,6 @@ class SQLiteDossierCandidateRepo(SQLiteRepoBase, DossierCandidateRepo):
         item_id: str,
         where: Mapping[str, Any],
         segment_id: str | None = None,
-        memory_day: str | None = None,
         session: Any | None = None,
     ) -> DossierCandidate:
         if session is None:
@@ -60,7 +58,6 @@ class SQLiteDossierCandidateRepo(SQLiteRepoBase, DossierCandidateRepo):
                     item_id=item_id,
                     where=where,
                     segment_id=segment_id,
-                    memory_day=memory_day,
                     session=managed_session,
                 )
                 managed_session.commit()
@@ -77,14 +74,12 @@ class SQLiteDossierCandidateRepo(SQLiteRepoBase, DossierCandidateRepo):
         normalized_name = normalize_category_name(proposed_name)
         if normalized_name is None:
             raise ValueError("Dossier candidate name must contain letters or digits")
-        normalized_day = date.fromisoformat(memory_day).isoformat() if memory_day is not None else None
 
         candidate = DossierCandidate(
             proposed_name=proposed_name.strip(),
             normalized_name=normalized_name,
             item_id=item_id,
             segment_id=segment_id,
-            memory_day=normalized_day,
         )
         statement = sqlite_insert(self._candidate_model).values(**candidate.model_dump(), **scope)
         statement = statement.on_conflict_do_nothing(

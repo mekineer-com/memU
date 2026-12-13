@@ -248,14 +248,12 @@ def test_candidate_lifecycle_is_durable_idempotent_and_scope_safe(tmp_path) -> N
         item_id=item.id,
         where=SCOPE,
         segment_id="first-segment",
-        memory_day="20260806",
     )
     duplicate = store.dossier_candidate_repo.add_candidate(
         proposed_name="health_span",
         item_id=item.id,
         where=SCOPE,
         segment_id="later-segment",
-        memory_day="2026-08-07",
     )
     other = store.dossier_candidate_repo.add_candidate(
         proposed_name="Health Span",
@@ -265,19 +263,11 @@ def test_candidate_lifecycle_is_durable_idempotent_and_scope_safe(tmp_path) -> N
     assert duplicate.id == first.id
     assert duplicate.proposed_name == "Health Span"
     assert duplicate.segment_id == "first-segment"
-    assert duplicate.memory_day == "2026-08-06"
     assert other.id != first.id
     store.close()
 
     reopened = _store(tmp_path)
     assert [row.id for row in reopened.dossier_candidate_repo.list_candidates(SCOPE)] == [first.id]
-    with pytest.raises(ValueError):
-        reopened.dossier_candidate_repo.add_candidate(
-            proposed_name="bad day",
-            item_id=item.id,
-            where=SCOPE,
-            memory_day="not-a-day",
-        )
 
 
 def test_clear_categories_removes_only_scoped_taxonomy_state(tmp_path) -> None:
@@ -605,9 +595,8 @@ async def test_dynamic_category_review_generation_is_strict_and_bundle_bound(tmp
             proposed_name="garden rituals",
             item_id=item.id,
             where=SCOPE,
-            memory_day=f"2026-08-0{index + 1}",
         )
-        for index, item in enumerate(items)
+        for item in items
     ]
     existing = _category(store, SCOPE, "Garden Life", kind="lore")
     soul_anchor = _category(store, SCOPE, "Test Soul", kind="lore", anchor_role="soul")

@@ -2029,6 +2029,7 @@ def test_graph_create_memory_preserves_exact_text_and_sets_review_state(from_cha
     assert node["summary"] == exact_text
     assert item.memory_type == ("profile" if from_chat else "knowledge")
     assert item.source_role == role
+    assert item.speaker_label == (scope[f"{role}_id"] if role in {"user", "soul"} else None)
     assert item.happened_at is None
     assert item.embedding == pytest.approx([0.4, 0.6])
     assert (item.approved_at is None) == from_chat
@@ -2202,12 +2203,10 @@ def test_graph_update_memory_summary_rechecks_baseline_after_embedding():
 
     class _Embedder:
         async def embed(self, _texts):
-            store.memory_item_repo.update_summary_with_history(
-                item_id=item.id,
-                summary="external edit",
-                embedding=[0.2],
-                where=scope,
-            )
+            with store._sessions.session() as session, session.begin():
+                store.memory_item_repo.update_summary_with_history(
+                    item_id=item.id, summary="external edit", embedding=[0.2], where=scope, session=session,
+                )
             return [[0.9]]
 
     service._select_embedding_client = lambda _ctx: _Embedder()  # type: ignore[method-assign]
@@ -2541,6 +2540,27 @@ def test_graph_category_membership_is_atomic_idempotent_and_citation_guarded():
         where=scope,
     )
     assert store.memory_category_repo.list_categories(scope)[category.id].updated_at == updated_at
+
+    archive = store.memory_category_repo.get_or_create_category(
+        name="Archive", description="Trips", embedding=[0.5], user_data=scope,
+        kind="topic", last_evidence_at=target.happened_at,
+    )
+    store.category_item_repo.link_item_category(target.id, archive.id, scope)
+    assert [row.id for row in service.list_active_dossiers(scope)] == [archive.id, category.id]
+
+    # Backdating leaves People with the cited memory, not its newer inactive member.
+    earlier = datetime(2024, 2, 29)
+    asyncio.run(service.graph_update_memory_summary(target.id, day=earlier.date(), where=scope))
+    people, trips = service.list_active_dossiers(scope)
+    assert (people.id, trips.id) == (category.id, archive.id)
+    assert people.last_evidence_at.replace(tzinfo=UTC) == cited.happened_at
+    assert trips.last_evidence_at.replace(tzinfo=UTC) == earlier.astimezone()
+    assert (people.updated_at, trips.updated_at) == (updated_at, archive.updated_at)
+
+    asyncio.run(service.graph_update_memory_summary(target.id, day=None, where=scope))
+    cleared = service.list_active_dossiers(scope)
+    assert [row.last_evidence_at.replace(tzinfo=UTC) for row in cleared] == [target.created_at] * 2
+    assert [row.updated_at for row in cleared] == [archive.updated_at, updated_at]
 
     detached = _review_category_membership(service,
         category.id,
@@ -2950,9 +2970,10 @@ def test_graph_delete_replacement_group_removes_hidden_versions_and_preserves_so
         memory_type="episode", summary="Other Soul", embedding=[1.0],
         user_data={"user_id": "TestOwner", "soul_id": "OtherSoul"},
     )
-    store.memory_item_repo.update_summary_with_history(
-        item_id=versions[0].id, summary="Corrected old version", embedding=[1.0], where=scope,
-    )
+    with store._sessions.session() as session, session.begin():
+        store.memory_item_repo.update_summary_with_history(
+            item_id=versions[0].id, summary="Corrected old version", embedding=[1.0], where=scope, session=session,
+        )
     category = store.memory_category_repo.get_or_create_category(
         name="Sketches", description="", embedding=[1.0], user_data=scope,
     )

@@ -124,7 +124,6 @@ class DossierCandidate(BaseRecord):
     normalized_name: str
     item_id: str
     segment_id: str | None = None
-    memory_day: str | None = None
     resolved_category_id: str | None = None
     resolved_at: datetime | None = None
     last_considered_at: datetime | None = None

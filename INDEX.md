@@ -95,7 +95,7 @@ Marcos-reviewed dossier prompts.
 |-------|-----------|
 | `MemoryItem` | id, scoped memory_ref, memory_type, summary, embedding, happened_at, provenance, merged_into, extra (JSON), approved_at |
 | `MemoryCategory` | id, name, description, embedding, summary approval fields, kind/subtype/entity/anchor, evidence/revision timestamps |
-| `DossierCandidate` | proposed/normalized name, item/segment/day provenance, consideration timestamp, optional resolved category/timestamp |
+| `DossierCandidate` | proposed/normalized name, item/segment provenance, consideration timestamp, optional resolved category/timestamp |
 | `memory_ref_counters` | scoped next `[M#]` value; owned by `memory_item_repo` |
 | `CategoryItem` | id, item_id, category_id, created_at, updated_at, reviewed_at (AI consideration, not human approval) |
 | `Resource` | id, url, modality, local_path, caption, embedding |

@@ -1057,26 +1057,9 @@ class GraphMixin:
                 store.category_item_repo.unlink_item_category(
                     memory_id, category_id, scope, session=session
                 )
-            remaining_ids = {
-                relation.item_id
-                for relation in store.category_item_repo.list_relations(
-                    relation_scope, session=session
-                )
-            }
-            active_items = store.memory_item_repo.list_items_by_ids(
-                remaining_ids, scope, session=session
-            )
-            last_evidence_at = max(
-                (
-                    when
-                    for item in active_items.values()
-                    if (when := _utc(item.happened_at or item.created_at)) is not None
-                ),
-                default=None,
-            )
             category = store.memory_category_repo.update_category(
                 category_id=category_id,
-                last_evidence_at=last_evidence_at,
+                last_evidence_at=store.memory_item_repo.category_evidence_at(category_id, scope, session),
                 where=scope,
                 session=session,
             )
@@ -1498,7 +1481,7 @@ class GraphMixin:
 
         store = self._get_database()
         scope = dict(where or {})
-        speaker_id, _ = _scoped_speaker(source_role, scope)
+        speaker_id, speaker_label = _scoped_speaker(source_role, scope)
         embedding_client = self._select_embedding_client(None)
         await self.ensure_dossier_anchors(scope, embedding_client=embedding_client)
         embedding = (await embedding_client.embed([text]))[0]
@@ -1513,6 +1496,7 @@ class GraphMixin:
                 user_data=scope,
                 source_role=source_role,
                 speaker_id=speaker_id,
+                speaker_label=speaker_label,
                 happened_at=happened_at,
                 session=session,
             )

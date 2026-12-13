@@ -1302,12 +1302,10 @@ class MemorizeMixin:
                 title = str(row["title"]).strip()
                 episode_summary = str(row["summary"]).strip()
                 episode_categories = list(row["categories"])
-                memory_date = str(row["day"])
-                happened_at_value = source_day_happened_at.get(memory_date)
+                happened_at_value = source_day_happened_at.get(str(row["day"]))
                 extra_payload: dict[str, Any] = {
                     "episode_item_title": title,
                     "episode_summary": episode_summary,
-                    "memory_date": memory_date,
                 }
                 if segment_id:
                     extra_payload["segment_id"] = segment_id

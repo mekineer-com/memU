@@ -16,7 +16,6 @@ class DossierCandidateRepo(Protocol):
         item_id: str,
         where: Mapping[str, Any],
         segment_id: str | None = None,
-        memory_day: str | None = None,
         session: Any | None = None,
     ) -> DossierCandidate: ...
 

@@ -181,10 +181,11 @@ async def test_dedupe_prepared_pairs_reject_concurrent_changes(tmp_path, monkeyp
         pairs = await prepare(*args, **kwargs)
         assert len(pairs) == 1
         if change == "edit":
-            store.memory_item_repo.update_summary_with_history(
-                item_id=anchor.id, summary="A completely different fictional topic",
-                embedding=[0.0, 1.0], where=scope,
-            )
+            with store._sessions.session() as session, session.begin():
+                store.memory_item_repo.update_summary_with_history(
+                    item_id=anchor.id, summary="A completely different fictional topic",
+                    embedding=[0.0, 1.0], where=scope, session=session,
+                )
         elif change == "delete":
             service.graph_delete_memories([anchor.id], where=scope)
         elif change in {"merge", "supersede"}:

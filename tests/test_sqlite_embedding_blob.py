@@ -43,12 +43,10 @@ def test_embedding_blob_round_trips_across_repositories(tmp_path) -> None:
         user_data=scope,
     )
     updated_item = store.memory_item_repo.update_item(item_id=item.id, embedding=[0.3, 0.4])
-    edited_item = store.memory_item_repo.update_summary_with_history(
-        item_id=item.id,
-        summary="after",
-        embedding=[0.5, 0.6],
-        where=scope,
-    )
+    with store._sessions.session() as session, session.begin():
+        edited_item = store.memory_item_repo.update_summary_with_history(
+            item_id=item.id, summary="after", embedding=[0.5, 0.6], where=scope, session=session,
+        )
 
     category = store.memory_category_repo.get_or_create_category(
         name="blob category",

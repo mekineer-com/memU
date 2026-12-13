@@ -6,7 +6,6 @@ import json
 import logging
 import uuid
 from collections.abc import Mapping
-from contextlib import nullcontext
 from datetime import UTC, datetime
 from types import EllipsisType
 from typing import Any
@@ -947,6 +946,30 @@ WHERE version = 1 AND model IN ({placeholders})
         ).all()
         return [self._to_memory_item(row, embedding=[]) for row in rows]
 
+    def category_evidence_at(self, category_id: str, scope: Mapping[str, Any], session: Any) -> datetime | None:
+        link = self._sqla_models.CategoryItem
+        item = self._memory_item_model
+        members = select(link.item_id).where(link.category_id == category_id, *self._build_filters(link, scope))
+        dates = select(item.happened_at, item.created_at).where(
+            item.id.in_(members), *self._build_filters(item, scope), self._active_item_filter(item),
+        )
+        # SQLite stores event times in local time and creation times in UTC.
+        return max(
+            (happened.astimezone(UTC) if happened is not None else created.replace(tzinfo=UTC)
+             for happened, created in session.exec(dates)),
+            default=None,
+        )
+
+    def _refresh_dossier_evidence(self, row: Any, session: Any) -> None:
+        scope = {field: getattr(row, field) for field in self._scope_fields}
+        link = self._sqla_models.CategoryItem
+        category = self._sqla_models.MemoryCategory
+        linked_ids = select(link.category_id).where(link.item_id == row.id, *self._build_filters(link, scope))
+        dossiers = select(category).where(category.id.in_(linked_ids), *self._build_filters(category, scope))
+        for dossier in session.exec(dossiers).all():
+            # Derived evidence doesn't invalidate a dossier's updated_at edit receipt.
+            dossier.last_evidence_at = self.category_evidence_at(dossier.id, scope, session)
+
     def update_summary_with_history(
         self,
         *,
@@ -960,79 +983,74 @@ WHERE version = 1 AND model IN ({placeholders})
         edited_by: str | None = None,
         approved: bool = False,
         expected_summary: str | None = None,
-        session: Any | None = None,
+        session: Any,
     ) -> MemoryItem:
         """None preserves attribution; a supplied triple replaces it, including nulls."""
-        own_session = session is None
-        with (self._sessions.session() if own_session else nullcontext(session)) as session:
-            if own_session:
-                session.execute(text("BEGIN IMMEDIATE"))
-            filters = [self._memory_item_model.id == item_id, *self._build_filters(self._memory_item_model, where)]
-            active_filter = self._active_item_filter(self._memory_item_model, include_superseded=False)
-            if active_filter is not None:
-                filters.append(active_filter)
-            row = session.exec(select(self._memory_item_model).where(*filters)).first()
-            if row is None:
-                msg = f"Item with id {item_id} not found"
-                raise KeyError(msg)
-            if expected_summary is not None and row.summary != expected_summary:
-                raise ValueError("summary_snapshot_stale")
+        filters = [self._memory_item_model.id == item_id, *self._build_filters(self._memory_item_model, where)]
+        active_filter = self._active_item_filter(self._memory_item_model, include_superseded=False)
+        if active_filter is not None:
+            filters.append(active_filter)
+        row = session.exec(select(self._memory_item_model).where(*filters)).first()
+        if row is None:
+            msg = f"Item with id {item_id} not found"
+            raise KeyError(msg)
+        if expected_summary is not None and row.summary != expected_summary:
+            raise ValueError("summary_snapshot_stale")
 
-            if happened_at is not ...:
-                row.happened_at = happened_at
-            if memory_type is not None:
-                row.memory_type = memory_type
-            if attribution is not None:
-                row.source_role, row.speaker_id, row.speaker_label = attribution
-            if summary is not None:
-                if embedding is None:
-                    raise ValueError("a wording change requires an embedding")
-                conn = session.connection()
-                conn.exec_driver_sql(
-                    """
+        if happened_at is not ...:
+            row.happened_at = happened_at
+        if memory_type is not None:
+            row.memory_type = memory_type
+        if attribution is not None:
+            row.source_role, row.speaker_id, row.speaker_label = attribution
+        if summary is not None:
+            if embedding is None:
+                raise ValueError("a wording change requires an embedding")
+            conn = session.connection()
+            conn.exec_driver_sql(
+                """
 INSERT INTO memory_item_edit_history
     (id, memory_item_id, summary_before, summary_after, embedding_before, edited_by, scope_json)
 VALUES (?, ?, ?, ?, ?, ?, ?)
 """,
-                    (
-                        str(uuid.uuid4()),
-                        item_id,
-                        row.summary,
-                        summary,
-                        self._get_row_embedding(row),
-                        edited_by,
-                        json.dumps(dict(where or {}), sort_keys=True),
-                    ),
-                )
-                row.summary = summary
-                # Reflection prefers this extracted paragraph over the corrected text.
-                if row.extra and "episode_summary" in row.extra:
-                    row.extra = {key: value for key, value in row.extra.items() if key != "episode_summary"}
-                self._set_row_embedding(row, embedding, session=session)
-            # Human edit (approved=True): "Save + approve" stamps a pending item once;
-            # an already-approved item just saves. Soul edits require re-approval.
-            if approved:
-                if row.approved_at is None:
-                    row.approved_at = self._now()
-            elif summary is not None:
-                row.approved_at = None
-            row.updated_at = self._now()
-            session.add(row)
-            session.flush()
-            session.refresh(row)
-            if summary is not None or memory_type is not None:
-                self._fts_upsert(session, item_id, row.summary, row.memory_type)
-            if summary is not None:
-                memberships = self._sqla_models.CategoryItem
-                session.exec(
-                    update(memberships)
-                    .where(memberships.item_id == item_id)
-                    .values(updated_at=row.updated_at)
-                )
-            item = self._to_memory_item(row)
-            if own_session:
-                session.commit()
-            return item
+                (
+                    str(uuid.uuid4()),
+                    item_id,
+                    row.summary,
+                    summary,
+                    self._get_row_embedding(row),
+                    edited_by,
+                    json.dumps(dict(where or {}), sort_keys=True),
+                ),
+            )
+            row.summary = summary
+            # Reflection prefers this extracted paragraph over the corrected text.
+            if row.extra and "episode_summary" in row.extra:
+                row.extra = {key: value for key, value in row.extra.items() if key != "episode_summary"}
+            self._set_row_embedding(row, embedding, session=session)
+        # Human edit (approved=True): "Save + approve" stamps a pending item once;
+        # an already-approved item just saves. Only Soul wording edits require re-approval.
+        if approved:
+            if row.approved_at is None:
+                row.approved_at = self._now()
+        elif summary is not None:
+            row.approved_at = None
+        row.updated_at = self._now()
+        session.add(row)
+        session.flush()
+        session.refresh(row)
+        if happened_at is not ...:
+            self._refresh_dossier_evidence(row, session)
+        if summary is not None or memory_type is not None:
+            self._fts_upsert(session, item_id, row.summary, row.memory_type)
+        if summary is not None:
+            memberships = self._sqla_models.CategoryItem
+            session.exec(
+                update(memberships)
+                .where(memberships.item_id == item_id)
+                .values(updated_at=row.updated_at)
+            )
+        return self._to_memory_item(row)
 
     # ── FTS5 helpers ──────────────────────────────────────────────────
 

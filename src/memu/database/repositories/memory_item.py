@@ -126,6 +126,8 @@ class MemoryItemRepo(Protocol):
         session: Any,
     ) -> list[MemoryItem]: ...
 
+    def category_evidence_at(self, category_id: str, scope: Mapping[str, Any], session: Any) -> datetime | None: ...
+
     def update_summary_with_history(
         self,
         *,
@@ -139,7 +141,7 @@ class MemoryItemRepo(Protocol):
         edited_by: str | None = None,
         approved: bool = False,
         expected_summary: str | None = None,
-        session: Any | None = None,
+        session: Any,
     ) -> MemoryItem: ...
 
     def vector_search_items(
