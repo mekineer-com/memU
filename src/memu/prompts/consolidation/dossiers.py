@@ -30,10 +30,10 @@ Current prose is labeled `S#` by section. Choose `keep` when it still holds, or
 `patch` to replace a section, add one after another, or remove one. Return only
 the sections that change; the rest stay exactly as they are.
 
-Sections hold meaning; a timeline places it in time, and every dated entry
-cites at least one `[M#]`. Use dates, ranges, months, or years consistently.
-Each block gives a target length to write toward, never a reason to cut what
-matters.
+Sections hold meaning; the timeline records notable events and turning points.
+Keep it current, citing each new entry with at least one [M#].  Use dates,
+ranges, months, or years consistently. Each block gives a target length to
+write toward, never a reason to cut what matters.
 
 Every dossier returns a description without citations: one or two sentences
 that capture its prose in your voice, not a label for the category. Keep the
