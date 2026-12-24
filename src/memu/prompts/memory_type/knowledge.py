@@ -37,7 +37,7 @@ PROMPT_BLOCK_RULES = """
 **Target: {target_items} items.** Prefer rich, concise memories: preserve the nuance and meaningful details of one theme in as few words as possible. Err toward fewer worthwhile items.
 
 ## Corrections
-Resolve contradictions by trusting the most recent and most certain account. When new knowledge corrects a prior fact, populate `<replaces_previous_fact>` with a brief description of the outdated fact. When it adds to the picture without replacing, omit the field. When uncertain, treat it as an addition.
+Resolve contradictions by trusting the most recent and most certain account. When new knowledge corrects a prior fact, populate `<replaces_previous_fact>` with a brief description of the incorrect fact. When it adds to the picture without replacing, omit the field. When uncertain, treat it as an addition.
 """
 
 PROMPT_BLOCK_CATEGORY = """
@@ -68,7 +68,7 @@ Return all memories wrapped in a single <item> element. Assign each value as a t
         <categories>
             <category>Category name</category>
         </categories>
-        <replaces_previous_fact>outdated fact this corrects (optional)</replaces_previous_fact>
+        <replaces_previous_fact>incorrect fact this corrects (optional)</replaces_previous_fact>
         <entities>
             <entity>
                 <name>entity name</name>

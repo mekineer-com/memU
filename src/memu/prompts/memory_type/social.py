@@ -59,7 +59,7 @@ Return all memories wrapped in a single <item> element. Assign each value as a t
         <categories>
             <category>Category name</category>
         </categories>
-        <replaces_previous_fact>outdated fact this corrects (optional)</replaces_previous_fact>
+        <replaces_previous_fact>incorrect fact this corrects (optional)</replaces_previous_fact>
         <entities>
             <entity>
                 <name>entity name</name>
