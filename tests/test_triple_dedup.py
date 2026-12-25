@@ -58,7 +58,7 @@ def test_connected_limit_counts_unique_nonseed_neighbors(store):
     seeds = [item.id for item in items[:4]]
     for item in items[1:]:
         store.triple_repo.add(_triple(seeds[0], "evokes", item.id), user_data=scope)
-    store.triple_repo.add(_triple(seeds[0], "shaped_by", items[4].id), user_data=scope)
+    store.triple_repo.add(_triple(items[4].id, "shapes", seeds[0]), user_data=scope)
     edges = store.triple_repo.get_connected_memory_edges(seeds, max_per_source=3, where=scope)
     assert {neighbor for neighbor, _predicate, _seed in edges} == {item.id for item in items[4:]}
 
@@ -89,7 +89,7 @@ def test_resolved_links_follow_both_endpoints_in_writer_session(store):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("predicate,inverse", [
-    ("caused_by", "causes"), ("shaped_by", "shapes"), ("evokes", "evoked_by"),
+    ("causes", "caused_by"), ("shapes", "shaped_by"), ("evokes", "evoked_by"),
     ("conflicts_with", "conflicts_with"), ("parallels", "parallels"),
 ])
 @pytest.mark.parametrize("seed_subject", [True, False])
@@ -431,11 +431,11 @@ async def test_relevant_earlier_self_supplements_ordinary_recall_once(store):
 
 def test_identical_triple_inserted_twice_dedups_to_one_row(store) -> None:
     scope = {"user_id": "tdu_identical", "soul_id": "s"}
-    first = store.triple_repo.add(_triple("id_a", "shaped_by", "id_b"), user_data=scope)
-    second = store.triple_repo.add(_triple("id_a", "shaped_by", "id_b"), user_data=scope)
+    first = store.triple_repo.add(_triple("id_b", "shapes", "id_a"), user_data=scope)
+    second = store.triple_repo.add(_triple("id_b", "shapes", "id_a"), user_data=scope)
 
     assert first.id == second.id
-    edges = store.triple_repo.get_edges_from("id_a", predicate="shaped_by", where=scope)
+    edges = store.triple_repo.get_edges_from("id_b", predicate="shapes", where=scope)
     assert len(edges) == 1
 
 
@@ -455,22 +455,22 @@ def test_symmetric_predicate_dedups_across_endpoint_order(store) -> None:
 
 def test_asymmetric_predicate_keeps_both_directions(store) -> None:
     scope = {"user_id": "tdu_asym", "soul_id": "s"}
-    store.triple_repo.add(_triple("asym_a", "caused_by", "asym_b"), user_data=scope)
-    store.triple_repo.add(_triple("asym_b", "caused_by", "asym_a"), user_data=scope)
+    store.triple_repo.add(_triple("asym_a", "causes", "asym_b"), user_data=scope)
+    store.triple_repo.add(_triple("asym_b", "causes", "asym_a"), user_data=scope)
 
-    assert len(store.triple_repo.get_edges_from("asym_a", predicate="caused_by", where=scope)) == 1
-    assert len(store.triple_repo.get_edges_from("asym_b", predicate="caused_by", where=scope)) == 1
+    assert len(store.triple_repo.get_edges_from("asym_a", predicate="causes", where=scope)) == 1
+    assert len(store.triple_repo.get_edges_from("asym_b", predicate="causes", where=scope)) == 1
 
 
 def test_dedup_is_scoped_per_user(store) -> None:
     scope_a = {"user_id": "tdu_scope_alpha", "soul_id": "s"}
     scope_b = {"user_id": "tdu_scope_beta", "soul_id": "s"}
 
-    store.triple_repo.add(_triple("sc_a", "shaped_by", "sc_b"), user_data=scope_a)
-    store.triple_repo.add(_triple("sc_a", "shaped_by", "sc_b"), user_data=scope_b)
+    store.triple_repo.add(_triple("sc_b", "shapes", "sc_a"), user_data=scope_a)
+    store.triple_repo.add(_triple("sc_b", "shapes", "sc_a"), user_data=scope_b)
 
-    assert len(store.triple_repo.get_edges_from("sc_a", predicate="shaped_by", where=scope_a)) == 1
-    assert len(store.triple_repo.get_edges_from("sc_a", predicate="shaped_by", where=scope_b)) == 1
+    assert len(store.triple_repo.get_edges_from("sc_b", predicate="shapes", where=scope_a)) == 1
+    assert len(store.triple_repo.get_edges_from("sc_b", predicate="shapes", where=scope_b)) == 1
 
 
 def test_invalidate_finds_canonicalized_row_regardless_of_argument_order(store) -> None:
@@ -488,16 +488,16 @@ def test_invalidate_finds_canonicalized_row_regardless_of_argument_order(store) 
 def test_bulk_memory_edges_keep_scope_direction_predicate_and_current_filters(store) -> None:
     scope = {"user_id": "tdu_bulk", "soul_id": "s"}
     other_scope = {"user_id": "tdu_bulk_other", "soul_id": "s"}
-    outgoing = store.triple_repo.add(_triple("bulk_a", "caused_by", "bulk_b"), user_data=scope)
-    incoming = store.triple_repo.add(_triple("bulk_c", "shaped_by", "bulk_a"), user_data=scope)
+    incoming = store.triple_repo.add(_triple("bulk_b", "causes", "bulk_a"), user_data=scope)
+    outgoing = store.triple_repo.add(_triple("bulk_a", "shapes", "bulk_c"), user_data=scope)
     ignored_predicate = store.triple_repo.add(_triple("bulk_a", "unrelated", "bulk_d"), user_data=scope)
-    other = store.triple_repo.add(_triple("bulk_a", "caused_by", "bulk_e"), user_data=other_scope)
+    other = store.triple_repo.add(_triple("bulk_e", "causes", "bulk_a"), user_data=other_scope)
     expired = store.triple_repo.add(_triple("bulk_a", "parallels", "bulk_f"), user_data=scope)
     store.triple_repo.invalidate("bulk_a", "parallels", "bulk_f", scope=scope)
 
     edges = store.triple_repo.list_edges_for_memories(
         {"bulk_a"},
-        {"caused_by", "shaped_by", "parallels"},
+        {"causes", "shapes", "parallels"},
         where=scope,
     )
 

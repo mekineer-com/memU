@@ -717,7 +717,7 @@ class RetrieveMixin:
             if all_seed_ids:
                 # Exclude "mentions" so expansion follows only semantic edges
                 sem_predicates = [
-                    "caused_by", "evokes", "conflicts_with", "parallels", "shaped_by",
+                    "causes", "evokes", "conflicts_with", "parallels", "shapes",
                 ]
                 expanded_edges = store.triple_repo.get_connected_memory_edges(
                     all_seed_ids,

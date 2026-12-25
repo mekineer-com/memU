@@ -21,7 +21,7 @@ from memu.database.sqlite.session import SQLiteSessionManager
 # things p-related to X" must query both subject and object directions
 # (get_connected_memory_edges already does this).
 SYMMETRIC_PREDICATES = frozenset({"conflicts_with", "parallels"})
-INVERSE_PREDICATES = {"caused_by": "causes", "shaped_by": "shapes", "evokes": "evoked_by"}
+INVERSE_PREDICATES = {"causes": "caused_by", "shapes": "shaped_by", "evokes": "evoked_by"}
 
 
 def _canonical_endpoints(predicate: str, subject_id: str, object_id: str) -> tuple[str, str]:
@@ -36,7 +36,7 @@ def memory_edge_key(subject: str, predicate: str, obj: str) -> tuple[str, str, s
 
 
 def resolve_memory_links(rows, targets, predicates, *, historical=False):
-    """Group original edges by their visible endpoints so Weekly can retire them."""
+    """Group original edges by their visible endpoints for Weekly and Atomic."""
     if not historical:
         for source, predicate, target in rows:
             if predicate == "superseded_by" and source in targets:
@@ -368,7 +368,16 @@ class SQLiteTripleRepo(SQLiteRepoBase, TripleRepo):
         if session is None:
             with self._sessions.session() as managed:
                 return self.resolved_memory_edges(predicates, where, session=managed, as_of=as_of)
+        return list(self.resolved_memory_edge_originals(predicates, where, session=session, as_of=as_of))
 
+    def resolved_memory_edge_originals(
+        self,
+        predicates: Collection[str] | None,
+        where: Mapping[str, Any] | None,
+        *,
+        session: Any,
+        as_of: datetime | None = None,
+    ) -> dict[tuple[str, str, str], list[tuple[str, str, str]]]:
         edge = self._triple_model
         stmt = select(edge.subject_id, edge.predicate, edge.object_id).where(
             edge.subject_kind == "memory", edge.object_kind == "memory",
@@ -382,7 +391,7 @@ class SQLiteTripleRepo(SQLiteRepoBase, TripleRepo):
             stmt = stmt.where(edge.predicate.in_({*predicates, "superseded_by"}))
         rows = session.exec(stmt).all()
         if not rows:
-            return []
+            return {}
 
         # Read only IDs. Both sides may have changed since the association was
         # written. Explicit historical reads retain the original corrected rows.
@@ -390,7 +399,7 @@ class SQLiteTripleRepo(SQLiteRepoBase, TripleRepo):
         targets = dict(session.exec(select(item.id, item.merged_into).where(
             *self._build_filters(item, where),
         )).all())
-        return list(resolve_memory_links(rows, targets, predicates, historical=as_of is not None))
+        return resolve_memory_links(rows, targets, predicates, historical=as_of is not None)
 
     def get_connected_memory_edges(
         self,

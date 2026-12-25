@@ -111,6 +111,9 @@ class _Repo:
 
 
 class _Triples:
+    def resolved_memory_edges(self, predicates, where):
+        return []
+
     def __init__(self):
         self.list_edges_for_memories_calls = 0
 
@@ -125,26 +128,26 @@ class _Triples:
                     object_kind="entity",
                 )
             ]
-        if subject_id == "m2" and predicate == "caused_by":
+        if subject_id == "m1" and predicate == "causes":
             return [
                 SimpleNamespace(
-                    subject_id="m2",
+                    subject_id="m1",
                     subject_kind="memory",
-                    predicate="caused_by",
-                    object_id="m1",
+                    predicate="causes",
+                    object_id="m2",
                     object_kind="memory",
                 )
             ]
         return []
 
     def get_edges_to(self, object_id, predicate=None, where=None):
-        if object_id == "m1" and predicate == "caused_by":
+        if object_id == "m2" and predicate == "causes":
             return [
                 SimpleNamespace(
-                    subject_id="m2",
+                    subject_id="m1",
                     subject_kind="memory",
-                    predicate="caused_by",
-                    object_id="m1",
+                    predicate="causes",
+                    object_id="m2",
                     object_kind="memory",
                 )
             ]
@@ -214,7 +217,7 @@ def test_graph_recent_returns_bounded_memory_graph():
     node_ids = {node["id"] for node in graph["nodes"]}
     edge_ids = {edge["id"] for edge in graph["edges"]}
     assert {"memory:m1", "memory:m2", "category:c1", "entity:e1"} <= node_ids
-    assert "semantic:m2:caused_by:m1" in edge_ids
+    assert "semantic:m1:causes:m2" in edge_ids
     assert "category:m1:c1" in edge_ids
     assert "mentions:m1:e1" in edge_ids
 
@@ -260,10 +263,10 @@ def test_graph_recent_uses_real_bounded_sqlite_reads():
     )
     store.triple_repo.add(
         Triple(
-            subject_id=older.id,
+            subject_id=newer.id,
             subject_kind="memory",
-            predicate="caused_by",
-            object_id=newer.id,
+            predicate="causes",
+            object_id=older.id,
             object_kind="memory",
         ),
         user_data=scope,
@@ -272,7 +275,7 @@ def test_graph_recent_uses_real_bounded_sqlite_reads():
     graph = service.graph_recent(where=scope, limit=1)
 
     edge_ids = {edge["id"] for edge in graph["edges"]}
-    assert f"semantic:{older.id}:caused_by:{newer.id}" in edge_ids
+    assert f"semantic:{newer.id}:causes:{older.id}" in edge_ids
 
 
 def test_growth_keeps_earlier_memory_and_identity_snapshots_stay_out_of_atomic():
@@ -1080,7 +1083,7 @@ def test_graph_atomic_canvas_source_includes_embeddings_and_category_tags():
     assert atoms["category:c1"]["entity_ids"] == []
     assert atoms["category:c1"]["entity_names"] == []
     edges = {(edge["source"], edge["target"], edge["predicate"]): edge for edge in out["edges"]}
-    assert edges[("memory:m2", "memory:m1", "caused_by")]["weight"] == 0.7
+    assert edges[("memory:m1", "memory:m2", "causes")]["weight"] == 0.7
     assert edges[("memory:m1", "memory:m2", "similarity")]["weight"] == pytest.approx(0.9938837)
     assert db.memory_item_repo.list_canvas_items_calls == 1
     assert db.triple_repo.list_edges_for_memories_calls == 1
@@ -1927,7 +1930,8 @@ def test_corrected_speaker_follows_merge_and_lost_target_cancels_combined_edit()
     assert service.graph_memory(item.id, where=scope) == merged
 
 
-def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, tmp_path):
+@pytest.mark.parametrize("current", [True, False])
+def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, tmp_path, current):
     monkeypatch.setattr(category_summary_journal, "JOURNAL_DIR", tmp_path)
     service = MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
@@ -1935,6 +1939,9 @@ def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, t
     )
     store = service._get_database()
     scope = {"user_id": "graph_edit", "soul_id": "s"}
+    if not current:
+        with store._sessions.engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO atomic_reflection_spans VALUES ('graph_edit','s','2025-01-01')")
     item = store.memory_item_repo.create_item(
         memory_type="episode",
         summary="old summary",
@@ -1971,14 +1978,14 @@ def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, t
     assert dated["happened_at"][:10] == "2024-02-29"
     assert dated["dossier_usages"][0]["cited"] and dated["memory_ref"] == item.memory_ref
     assert store.memory_item_repo.get_item(item.id).embedding == pytest.approx([0.1])
-    assert service.list_due_dossiers(scope) == []
+    assert bool(service.list_due_dossiers(scope)) is current
     with store._sessions.engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT count(*) FROM memory_item_edit_history").scalar() == 0
 
     retyped = asyncio.run(service.graph_update_memory_summary(item.id, memory_type="knowledge", where=scope))
     assert retyped["memory_type"] == "knowledge"
     assert retyped["dossier_usages"] == dated["dossier_usages"]
-    assert service.list_due_dossiers(scope) == []
+    assert bool(service.list_due_dossiers(scope)) is current
     assert store.memory_item_repo.get_item(item.id).extra["episode_summary"] == "Original reflection text"
     with store._sessions.engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT memory_type FROM memory_items_fts WHERE item_id=?", (item.id,)).scalar() == "knowledge"
@@ -1993,18 +2000,18 @@ def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, t
     assert saved.extra["episode_item_title"] == "Routine"
     assert saved.summary == "new summary"
     assert saved.embedding == pytest.approx([0.9, 0.8])
-    assert [row.id for row in service.list_due_dossiers(scope)] == [dossier.id]
+    assert [row.id for row in service.list_due_dossiers(scope)] == ([dossier.id] if current else [])
     assert service.list_due_dossiers(scope, segment_ids=["current-segment"]) == []
     assert [row.id for row in service.list_due_dossiers(
         scope, segment_ids=["current-segment"], include_reviewed_changes=True,
-    )] == [dossier.id]
+    )] == ([dossier.id] if current else [])
     assert service.list_due_dossiers(
         scope, segment_ids=["current-segment"], include_reviewed_changes=True,
         excluded_segment_ids=["old-segment"],
     ) == []
     assert store.memory_category_repo.list_categories(scope)[dossier.id].summary == dossier.summary
     corrected_relation = store.category_item_repo.list_relations({**scope, "item_id": item.id})[0]
-    assert corrected_relation.updated_at.replace(tzinfo=UTC) == saved.updated_at
+    assert (corrected_relation.updated_at.replace(tzinfo=UTC) == saved.updated_at) is current
     assert corrected_relation.reviewed_at == relation.updated_at
     with store._sessions.engine.connect() as conn:
         row = conn.exec_driver_sql(
@@ -2471,6 +2478,35 @@ def test_category_graph_projection_exposes_canonical_dossier_state():
 
     pending = {category["id"]: category for category in service.graph_list_pending(where=scope)["categories"]}
     assert pending[f"category:{active.id}"]["category_kind"] == "topic"
+
+
+def test_atomic_filing_tracks_the_experience_day_not_save_time():
+    service = MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
+        user_config={"model": GraphScope},
+    )
+    store = service.database
+    scope = {"user_id": "owner", "soul_id": "fictional"}
+    category = store.memory_category_repo.get_or_create_category(
+        name="Workshop", description="Workshop", embedding=[0.1], user_data=scope, kind="topic",
+    )
+    item = store.memory_item_repo.create_item(
+        memory_type="knowledge", summary="A new bench", embedding=[0.1], user_data=scope,
+    )
+    def file():
+        _review_category_membership(service, category.id, item.id, attached=True,
+                                    expected_displayed_summary="Workshop", where=scope)
+
+    file()
+    assert not service.list_due_dossiers(scope)
+    with store._sessions.engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO atomic_reflection_spans VALUES ('owner','fictional','2025-01-02')")
+    for day, due in [(1, False), (2, True), (3, True), (1, False)]:
+        asyncio.run(service.graph_update_memory_summary(item.id, day=datetime(2025, 1, day).date(), where=scope))
+        file()
+        assert bool(service.list_due_dossiers(scope, segment_ids=["new"], include_reviewed_changes=True)) is due
+        assert bool(store.memory_item_repo.get_item(item.id).extra.get("atomic_pending")) is due
+    assert store.memory_item_repo.get_item(item.id).approved_at is None
 
 
 def test_graph_category_membership_is_atomic_idempotent_and_citation_guarded():

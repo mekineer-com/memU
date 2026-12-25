@@ -16,10 +16,11 @@ from memu.app.category_summary_journal import append_category_summary_journal
 from memu.app.dossier import DossierRevisionStaleError
 from memu.app.memorize_speakers import _normalize_speaker_slug
 from memu.database.models import DossierKind, MemoryCategory, MemoryType, Triple, entity_is_ignored, normalize_entity_name
+from memu.database.sqlite.repositories.memory_item_repo import atomic_current
 from memu.database.vector import cosine_similarity, cosine_topk
 from memu.utils.taxonomy import DOSSIER_KINDS, dossier_scope
 
-SEMANTIC_PREDICATES = ["caused_by", "evokes", "conflicts_with", "parallels", "shaped_by"]
+SEMANTIC_PREDICATES = ["causes", "evokes", "conflicts_with", "parallels", "shapes"]
 ENTITY_PROPERTY_KEYS = {"origin", "active", "relationship", "aliases", "source_refs", "ignored"}
 logger = logging.getLogger(__name__)
 
@@ -448,6 +449,7 @@ class GraphMixin:
                 node["ignored_entity_mentions"] = ignored_mentions
         if include_historical:
             node["historical"] = historical
+        node["memory_links"] = []
         if historical:
             successor_ids = {
                 edge.object_id
@@ -457,14 +459,105 @@ class GraphMixin:
             if item.merged_into:
                 successor_ids.add(item.merged_into)
             successors = store.memory_item_repo.list_items_by_ids(
-                successor_ids, where, include_superseded=True, include_merged=True,
+                successor_ids, _visible_memories(where), include_superseded=True, include_merged=True,
             )
             node["successor_ids"] = [f"memory:{successor_id}" for successor_id in sorted(successors)]
             node["successor_refs"] = {
                 f"memory:{row.id}": self.format_memory_ref(row.memory_ref)
                 for row in successors.values() if row.memory_ref is not None
             }
+        elif item.memory_ref is not None:
+            edges = [
+                (left, relation, right)
+                for left, relation, right in store.triple_repo.resolved_memory_edges(
+                    [*SEMANTIC_PREDICATES, "evolved_into", "part_of"], where,
+                )
+                if item.id in (left, right)
+            ]
+            if edges:
+                ids = {mid for left, _, right in edges for mid in (left, right)} - {item.id}
+                others = store.memory_item_repo.list_items_by_ids(ids, _visible_memories(where))
+                for left, relation, right in edges:
+                    other = others.get(right if left == item.id else left)
+                    if other is None or other.memory_ref is None:
+                        continue
+                    node["memory_links"].append({
+                        "from": item.memory_ref if left == item.id else other.memory_ref,
+                        "relation": relation,
+                        "to": item.memory_ref if right == item.id else other.memory_ref,
+                        "day": other.happened_at.date().isoformat() if other.happened_at else None,
+                    })
         return node
+
+    def graph_set_memory_link(
+        self, *, action: str, relation: str, from_ref: int, to_ref: int, where: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        from memu.app.memorize_dedupe import _reaches
+        from memu.database.sqlite.repositories.triple_repo import memory_edge_key
+
+        scope = dossier_scope(where)
+        if action not in ("add", "remove"):
+            raise ValueError("action must be add or remove")
+        if relation not in (*SEMANTIC_PREDICATES, "evolved_into", "part_of"):
+            raise ValueError("unsupported memory relation")
+        if any(type(ref) is not int or not 0 < ref < 2**63 for ref in (from_ref, to_ref)) or from_ref == to_ref:
+            raise ValueError("from and to must be distinct positive memory numbers")
+
+        store = self._get_database()
+        with store._sessions.session() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            items = store.memory_item_repo.list_items(
+                {**_visible_memories(scope), "memory_ref__in": [from_ref, to_ref]},
+                include_embeddings=False, session=session,
+            )
+            if len(items) != 2:
+                return None
+            by_ref = {item.memory_ref: item for item in items.values()}
+            source, target = by_ref[from_ref], by_ref[to_ref]
+            key = memory_edge_key(source.id, relation, target.id)
+            links = store.triple_repo.resolved_memory_edge_originals([relation], scope, session=session)
+            changed = (action == "add") != (key in links)
+            if changed and action == "add":
+                properties = {"source": "atomic"}
+                if relation == "part_of" and (
+                    source.memory_type not in get_args(ChatMemoryType) or source.memory_type == "episode"
+                    or target.memory_type != "episode"
+                ):
+                    raise ValueError("part_of must link a profile, behavior, social or knowledge memory to an episode")
+                if relation == "evolved_into":
+                    progression: dict[str, set[str]] = {}
+                    for left, _, right in links:
+                        progression.setdefault(left, set()).add(right)
+                    if _reaches(progression, target.id, source.id):
+                        raise ValueError("evolved_into would create a cycle")
+                    if not atomic_current(session, target.happened_at, scope):
+                        properties["historical"] = True
+                store.triple_repo.add(
+                    Triple(
+                        subject_id=source.id, subject_kind="memory", predicate=relation,
+                        object_id=target.id, object_kind="memory", properties=properties,
+                    ),
+                    user_data=scope, session=session,
+                )
+            elif changed:
+                for left, predicate, right in links[key]:
+                    store.triple_repo.invalidate(left, predicate, right, scope, session=session)
+
+            categories = store.memory_category_repo.list_categories(scope, session=session)
+            memberships = store.category_item_repo.list_relations(
+                {**scope, "item_id__in": list(items)}, session=session,
+            )
+            usages = self._dossier_usages_by_item(items.values(), categories, memberships)
+            dossiers = {}
+            for group in usages.values():
+                for usage in group:
+                    if usage["cited"] or usage["id"] not in dossiers:
+                        dossiers[usage["id"]] = {field: usage[field] for field in ("id", "name", "cited")}
+            session.commit()
+        return {
+            "from": items[key[0]].memory_ref, "relation": relation, "to": items[key[2]].memory_ref,
+            "changed": changed, "dossier_usages": sorted(dossiers.values(), key=lambda row: row["name"].casefold()),
+        }
 
     def graph_atomic_atoms(
         self,
@@ -1056,7 +1149,11 @@ class GraphMixin:
                     f"remove {self.format_memory_ref(item.memory_ref)} from dossier text first"
                 )
             if attached:
-                store.category_item_repo.link_item_category(memory_id, category_id, scope, session=session)
+                link = store.category_item_repo.link_item_category(memory_id, category_id, scope, session=session)
+                if not atomic_current(session, item.happened_at, scope):
+                    store.category_item_repo.mark_reviewed(
+                        category_id, {memory_id}, scope, reviewed_at=link.updated_at, session=session,
+                    )
             else:
                 store.category_item_repo.unlink_item_category(
                     memory_id, category_id, scope, session=session
@@ -1493,11 +1590,13 @@ class GraphMixin:
         if session_cm is None:
             raise RuntimeError("Graph memory creation requires SQLite")
         with session_cm as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             item = store.memory_item_repo.create_item(
                 memory_type=memory_type,
                 summary=text,
                 embedding=embedding,
                 user_data=scope,
+                extra={"atomic_pending": True} if atomic_current(session, happened_at, scope) else None,
                 source_role=source_role,
                 speaker_id=speaker_id,
                 speaker_label=speaker_label,

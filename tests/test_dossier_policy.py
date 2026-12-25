@@ -1195,6 +1195,39 @@ async def test_cited_change_survives_import_deferral_and_tracks_replacements(tmp
     assert [item.summary for item in revision_status_items(bundle)["search"]] == [final.summary]
 
 
+def test_historical_atomic_link_stays_quiet_but_leads_to_new_developments(tmp_path):
+    service = _service(tmp_path, retrieve_config={"item": {"top_k": 0}})
+    _seed_anchors(service)
+    store = service.database
+    old, middle, later = [
+        store.memory_item_repo.create_item(
+            memory_type="profile", summary=name, embedding=[1.0, 0.0], user_data=SCOPE,
+            happened_at=datetime(year, 1, 1),
+        ) for name, year in (("Apprentice", 2020), ("Pilot", 2021), ("Instructor", 2025))
+    ]
+    category = _category(service, "Flight", summary=f"## Flight\nApprentice [M{old.memory_ref}]")
+    relation = store.category_item_repo.link_item_category(old.id, category.id, SCOPE)
+    _mark_reviewed(store, category.id, [old.id], relation.updated_at)
+    with store._sessions.engine.begin() as con:
+        con.exec_driver_sql("INSERT INTO atomic_reflection_spans VALUES (?, ?, ?)",
+                            (SCOPE["user_id"], SCOPE["soul_id"], "2024-12-01"))
+    service.graph_set_memory_link(
+        action="add", relation="evolved_into", from_ref=old.memory_ref, to_ref=middle.memory_ref, where=SCOPE,
+    )
+    def updates():
+        return service._append_dossier_updates(
+            {"store": store, "where": SCOPE}, {category.id: category.summary}, {category.id: category},
+        )
+    assert not updates()
+    assert not service.list_due_dossiers(SCOPE)
+    store.triple_repo.add(Triple(
+        subject_id=middle.id, subject_kind="memory", predicate="evolved_into",
+        object_id=later.id, object_kind="memory", properties={"source": "compare"},
+    ), user_data=SCOPE)
+    assert set(updates()) == {old.id, middle.id, later.id}
+    assert [row.id for row in service.list_due_dossiers(SCOPE)] == [category.id]
+
+
 def test_dossier_changes_follow_scoped_progressions_from_merged_source(tmp_path):
     service = _service(tmp_path, retrieve_config={"item": {"top_k": 0}})
     store = service.database

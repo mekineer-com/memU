@@ -21,8 +21,8 @@ When two [M#] memories are connected, add an edge. Use <invalidate> to remove co
 
 | Connection | Meaning | Subject → Object |
 |---|---|---|
-| `caused_by` | Direct cause | Effect → Cause |
-| `shaped_by` | Lasting influence | Outcome → Influence |
+| `causes` | Direct cause | Cause → Effect |
+| `shapes` | Lasting influence | Influence → Outcome |
 | `parallels` | Shared pattern | Either order |
 | `evokes` | Emotional association | Trigger → What's remembered |
 | `conflicts_with` | Unresolved contradiction | Either order |
@@ -105,9 +105,9 @@ Companion memory comes last.
   </intentions>
   <edges>
     <edge>
-      <subject_id>[M31]</subject_id>
-      <predicate>shaped_by</predicate>
-      <object_id>[M12]</object_id>
+      <subject_id>[M12]</subject_id>
+      <predicate>shapes</predicate>
+      <object_id>[M31]</object_id>
       <confidence>0.8</confidence>
     </edge>
     <invalidate>

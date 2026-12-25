@@ -167,7 +167,9 @@ class _DossierLineage:
             if old == new or "narrative_self" in (self.items[old].memory_type, self.items[new].memory_type):
                 continue
             targets = self.progressions.setdefault(old, {})
-            targets[new] = max(targets.get(new, 0), _timestamp(edge.created_at), old_at, new_at)
+            # A historical link is traversable, but is not new evidence.
+            added = 0 if (edge.properties or {}).get("historical") else _timestamp(edge.created_at)
+            targets[new] = max(targets.get(new, 0), added, old_at, new_at)
 
     def survivor(self, item_id: str) -> tuple[str, float]:
         seen: set[str] = set()
@@ -535,7 +537,10 @@ class DossierMixin:
                 if relation.item_id not in excluded_ids and relation.item_id not in deferred
                 and (_membership_needs_review(relation) or relation.item_id in inactive_ids)
                 and (evidence_ids is None or relation.item_id in evidence_ids or (
-                    include_reviewed_changes and (relation.item_id in inactive_ids or relation.reviewed_at is not None)
+                    include_reviewed_changes and (
+                        relation.item_id in inactive_ids or relation.reviewed_at is not None
+                        or not linked_items[relation.item_id].segment_id
+                    )
                 ))
             ]
             due_citations = [

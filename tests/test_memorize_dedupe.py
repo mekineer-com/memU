@@ -142,7 +142,7 @@ async def test_mixed_decisions_stale_endpoints_and_progression_protection(store)
             <merged_into duplicate="[M2]" keep="[M3]"/>
             <superseded_by wrong="[M2]" correct="[M2]"/>
             <merged_into duplicate="[M4]" keep="[M99]"/>
-            <caused_by subject="[M4]" object="[M5]"/>
+            <causes subject="[M5]" object="[M4]"/>
             <evolved_into earlier="[M6]" later="[M5]"/>
             <merged_into duplicate="[M5]" keep="[M7]"/>
         </connections>"""

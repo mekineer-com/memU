@@ -29,6 +29,16 @@ _SCORE_FIELDS: tuple[str, ...] = ("confidence", "reflection_salience", "emotiona
 _MISSING_CALIBRATION_WARNED: set[tuple[str, str]] = set()
 
 
+def atomic_current(session: Any, happened_at: datetime | None, scope: Mapping[str, Any]) -> bool:
+    if happened_at is None:
+        return False
+    through = session.connection().exec_driver_sql(
+        "SELECT through_day FROM atomic_reflection_spans WHERE user_id=? AND soul_id=?",
+        (scope.get("user_id"), scope.get("soul_id")),
+    ).scalar()
+    return through is None or happened_at.date().isoformat() >= through
+
+
 class SQLiteMemoryItemRepo(SQLiteRepoBase, MemoryItemRepo):
     """SQLite implementation of memory item repository."""
 
@@ -999,6 +1009,9 @@ WHERE version = 1 AND model IN ({placeholders})
         if expected_summary is not None and row.summary != expected_summary:
             raise ValueError("summary_snapshot_stale")
 
+        day_changed = happened_at is not ... and (
+            (happened_at and happened_at.date()) != (row.happened_at and row.happened_at.date())
+        )
         if happened_at is not ...:
             row.happened_at = happened_at
         if memory_type is not None:
@@ -1030,6 +1043,15 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
             if row.extra and "episode_summary" in row.extra:
                 row.extra = {key: value for key, value in row.extra.items() if key != "episode_summary"}
             self._set_row_embedding(row, embedding, session=session)
+        reconsider = day_changed or summary is not None
+        current = reconsider and atomic_current(session, row.happened_at, where or {})
+        if reconsider:
+            extra = dict(row.extra or {})
+            if current:
+                extra["atomic_pending"] = True
+            else:
+                extra.pop("atomic_pending", None)
+            row.extra = extra
         # Human edit (approved=True): "Save + approve" stamps a pending item once;
         # an already-approved item just saves. Only Soul wording edits require re-approval.
         if approved:
@@ -1045,12 +1067,19 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
             self._refresh_dossier_evidence(row, session)
         if summary is not None or memory_type is not None:
             self._fts_upsert(session, item_id, row.summary, row.memory_type)
-        if summary is not None:
+        if current:
             memberships = self._sqla_models.CategoryItem
             session.exec(
                 update(memberships)
                 .where(memberships.item_id == item_id)
                 .values(updated_at=row.updated_at)
+            )
+        elif day_changed and not row.segment_id and not row.resource_id:
+            # Redating a manual memory back into the past cancels only its own review.
+            memberships = self._sqla_models.CategoryItem
+            session.exec(
+                update(memberships).where(memberships.item_id == item_id)
+                .values(reviewed_at=row.updated_at)
             )
         return self._to_memory_item(row)
 

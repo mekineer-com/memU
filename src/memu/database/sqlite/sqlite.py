@@ -29,6 +29,13 @@ from memu.database.sqlite.session import SQLiteSessionManager
 
 logger = logging.getLogger(__name__)
 
+ATOMIC_SPANS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS atomic_reflection_spans (
+    user_id TEXT NOT NULL, soul_id TEXT NOT NULL, through_day TEXT NOT NULL,
+    PRIMARY KEY (user_id, soul_id)
+)
+"""
+
 
 class SQLiteStore(Database):
     """SQLite database store implementation.
@@ -257,6 +264,7 @@ ON memory_item_edit_history(memory_item_id, edited_at)
         self._ensure_model_score_calibration_table()
         self._ensure_memory_item_edit_history_table()
         with self._sessions.engine.begin() as conn:
+            conn.exec_driver_sql(ATOMIC_SPANS_SCHEMA)
             conn.exec_driver_sql("""
                 CREATE TABLE IF NOT EXISTS atomic_memory_removals (
                     id INTEGER PRIMARY KEY,
