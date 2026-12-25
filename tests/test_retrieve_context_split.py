@@ -377,7 +377,10 @@ async def test_category_sufficiency_requests_visible_memory_refs():
         "category_pool": {"c1": category},
         "category_summary_lookup": {"c1": category.summary},
         "category_hits": [("c1", 0.9)],
-        "store": SimpleNamespace(memory_item_repo=SimpleNamespace(list_items=lambda *_a, **_kw: {})),
+        "store": SimpleNamespace(
+            category_item_repo=SimpleNamespace(list_relations=lambda *_a, **_kw: []),
+            memory_item_repo=SimpleNamespace(list_items=lambda *_a, **_kw: {}),
+        ),
         "where": {},
         "mental_health_enabled": False,
     }

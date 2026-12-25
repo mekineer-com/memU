@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
 
-from memu.app.dossier import _DossierLineage
+from memu.app.dossier import _DossierLineage, _item_sort_key, _membership_needs_review
+from memu.app.dossier_revision import render_memory_records
 from memu.database.models import entity_is_ignored
 from memu.utils.taxonomy import format_category_summary_line
 from memu.database.vector import (
@@ -431,39 +432,48 @@ class RetrieveMixin:
         })
         return state
 
-    def _check_dossier_citations(
+    def _append_dossier_updates(
         self, state: WorkflowState, summaries: dict[str, str], categories: dict[str, Any],
-    ) -> list[int]:
-        """Do not rely on stale prose while a cited change awaits dossier review."""
-        refs = {ref for summary in summaries.values() for ref in self.extract_memory_refs(summary)}
-        if not refs:
-            return []
-        lineage = _DossierLineage(state["store"], state["where"], {}, refs=refs)
-        corrected: set[int] = set()
-        requested = []
-        for item in lineage.items.values():
-            if item.memory_ref not in refs:
-                continue
-            current, _ = lineage.survivor(item.id)
-            # A cited duplicate may lead to a keeper that was later corrected.
-            original = item
-            while original.merged_into:
-                original = lineage.items[original.merged_into]
-            if current != original.id:
-                corrected.add(item.memory_ref)
-            if item.memory_ref in corrected or current in lineage.progressions:
-                requested.append(item.memory_ref)
-        if corrected:
-            for cid, summary in summaries.items():
-                lines = []
-                for line in summary.splitlines():
-                    stale = corrected.intersection(self.extract_memory_refs(line))
-                    if stale:
-                        line = " ".join(f"[M{ref}] was corrected." for ref in sorted(stale))
-                    lines.append(line)
-                summaries[cid] = "\n".join(lines)
-                categories[cid] = categories[cid].model_copy(update={"summary": summaries[cid]})
-        return requested
+    ) -> set[str]:
+        """Show pending evidence in this turn only, before judging sufficiency."""
+        store, scope = state["store"], state["where"]
+        relations = store.category_item_repo.list_relations({**scope, "category_id__in": list(summaries)})
+        pending = {rel.item_id for rel in relations if _membership_needs_review(rel)}
+        members = store.memory_item_repo.list_items_by_ids(pending, scope) if pending else {}
+        refs = {cid: set(self.extract_memory_refs(text)) for cid, text in summaries.items()}
+        lineage = _DossierLineage(store, scope, members, refs=set().union(*refs.values()))
+        items = lineage.items
+        shown: set[str] = set()
+        for cid, summary in summaries.items():
+            links = [rel for rel in relations if rel.category_id == cid]
+            ids = {rel.item_id for rel in links if rel.item_id in members and _membership_needs_review(rel)}
+            cited = {mid for mid, item in items.items() if item.memory_ref in refs[cid]}
+            due, _ = lineage.citation_review(cited, links, None, set())
+            changes = set(lineage.changes(ids | set(due), set()))
+            for mid in cited & lineage.replacements.keys():
+                # A cited duplicate's keeper may itself have been corrected.
+                current, _ = lineage.survivor(mid)
+                original = items[mid]
+                while original.merged_into:
+                    original = items[original.merged_into]
+                if current != original.id:
+                    changes.add((mid, "superseded_by", current))
+                    changes.update(lineage.changes({current}, set()))
+            lines = []
+            for old, predicate, new in sorted(changes):
+                if predicate == "evolved_into":
+                    ids.add(old)
+                ids.add(new)
+                lines.append(f"[M{items[old].memory_ref}] {predicate} [M{items[new].memory_ref}]")
+            records = [items[mid] for mid in ids - shown if _ordinary_memory(items[mid])]
+            if records:
+                lines.append(render_memory_records(sorted(records, key=_item_sort_key), include_relative=False))
+                shown.update(item.id for item in records)
+            if lines:
+                text = summary + "\n\n### Memories since my last revision\n" + "\n".join(lines)
+                summaries[cid] = text
+                categories[cid] = categories[cid].model_copy(update={"summary": text})
+        return shown
 
     async def _rag_category_sufficiency(self, state: WorkflowState, step_context: Any) -> WorkflowState:
         if not state.get("needs_retrieval"):
@@ -472,7 +482,6 @@ class RetrieveMixin:
             return state
 
         retrieved_content = ""
-        changed_refs = []
         hits = [] if bool(state.get("force_retrieve")) else (state.get("category_hits") or [])
         if hits:
             store = state["store"]
@@ -481,7 +490,8 @@ class RetrieveMixin:
             lookup = state.get("category_summary_lookup", {})
             summaries = {cid: lookup.get(cid) or category_pool[cid].summary or "" for cid, _ in hits}
             if state.get("as_of") is None:
-                changed_refs = self._check_dossier_citations(state, summaries, category_pool)
+                category_pool = state["category_pool"] = dict(category_pool)
+                state["dossier_item_ids"] = self._append_dossier_updates(state, summaries, category_pool)
             retrieved_content = self._format_category_content(
                 hits,
                 summaries,
@@ -515,7 +525,7 @@ class RetrieveMixin:
                 llm_client=llm_client,
             )
         requested = self.extract_memory_refs(raw_response) if retrieved_content else []
-        state["requested_memory_refs"] = list(dict.fromkeys(requested + changed_refs))
+        state["requested_memory_refs"] = list(dict.fromkeys(requested))
         if state.get("temporal_start") is None and state.get("temporal_end") is None:
             state["temporal_start"], state["temporal_end"] = self._extract_temporal_range(raw_response)
         if mental_health_enabled:
@@ -587,8 +597,10 @@ class RetrieveMixin:
         store = state["store"]
         where_filters = state["where"]
         include_superseded = state.get("as_of") is not None
+        shown = state.get("dossier_item_ids", set())
+        item_filters = {**where_filters, "id__not_in": shown} if shown else where_filters
         items_pool = store.memory_item_repo.list_items(
-            where_filters,
+            item_filters,
             include_superseded=include_superseded,
             include_embeddings=False,
         )
@@ -596,7 +608,7 @@ class RetrieveMixin:
         for memory_ref in requested_refs:
             item = store.memory_item_repo.get_item_by_memory_ref(memory_ref, where_filters)
             seen: set[str] = set()
-            while item is not None and item.id not in items_pool and item.id not in seen:
+            while item is not None and item.id not in shown and item.id not in items_pool and item.id not in seen:
                 seen.add(item.id)
                 target_id = item.merged_into
                 if not target_id and not include_superseded:
@@ -634,7 +646,7 @@ class RetrieveMixin:
         vector_hits = store.memory_item_repo.vector_search_items(
             qvec,
             search_top_k,
-            where=where_filters,
+            where=item_filters,
             ranking=item_cfg.ranking,
             recency_decay_days=item_cfg.recency_decay_days,
             fts_query=state.get("active_query"),
@@ -678,7 +690,7 @@ class RetrieveMixin:
                     as_of=state.get("as_of"),
                 )
                 entity_items = store.memory_item_repo.list_items_by_ids(
-                    set(entity_seed_ids),
+                    set(entity_seed_ids) - shown,
                     where_filters,
                     include_superseded=include_superseded,
                     include_embeddings=True,

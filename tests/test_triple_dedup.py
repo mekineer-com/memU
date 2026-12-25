@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
@@ -280,7 +281,7 @@ async def test_cited_changes_reach_turn_even_when_dossier_seems_sufficient(store
     store.triple_repo.add(_triple(wrong.id, "superseded_by", old.id), user_data=scope)
     store.triple_repo.add(_triple(old.id, "evolved_into", new.id), user_data=scope)
     category = MemoryCategory(name="Places", description="Travel",
-                              summary=f"Bought a castle [M{duplicate.memory_ref}].\nRented a cabin [M{old.memory_ref}].")
+                              summary=f"Bought a castle [M{duplicate.memory_ref}]. I love soup. Rented a cabin [M{old.memory_ref}].")
     mixin = RetrieveMixin()
     mixin.retrieve_config = RetrieveConfig()
     mixin.extract_memory_refs = DossierMixin.extract_memory_refs
@@ -288,7 +289,11 @@ async def test_cited_changes_reach_turn_even_when_dossier_seems_sufficient(store
     mixin._model_dump_without_embeddings = lambda row: row.model_dump(exclude={"embedding"})
 
     async def decide(*_args, **kwargs):
-        assert wrong.summary not in kwargs["retrieved_content"]
+        text = kwargs["retrieved_content"]
+        assert category.summary in text
+        assert f"[M{duplicate.memory_ref}] superseded_by [M{old.memory_ref}]" in text
+        assert f"[M{old.memory_ref}] evolved_into [M{new.memory_ref}]" in text
+        assert new.summary in text
         return False, "travel", "<decision>NO_RETRIEVE</decision>"
 
     mixin._decide_if_retrieval_needed = decide
@@ -297,12 +302,78 @@ async def test_cited_changes_reach_turn_even_when_dossier_seems_sufficient(store
         "category_pool": {category.id: category}, "category_hits": [(category.id, .9)],
         "category_summary_lookup": {category.id: category.summary}, "store": store, "where": scope,
     }, None)
-    assert set(state["requested_memory_refs"]) == {old.memory_ref, duplicate.memory_ref}
+    assert not state["requested_memory_refs"]
     await mixin._rag_recall_items(state, None)
     result = mixin._rag_build_context(state, None)["response"]
-    assert wrong.summary not in result["categories"][0]["summary"]
-    assert wrong.summary in category.summary
-    assert [it["id"] for it in result["items"]] == [old.id, new.id]
+    assert result["categories"][0]["summary"].startswith(category.summary)
+    assert new.summary in result["categories"][0]["summary"]
+    assert new.summary not in category.summary
+    assert not result["items"]
+
+
+@pytest.mark.asyncio
+async def test_pending_dossier_memories_before_search_and_after_review(store):
+    scope = {"user_id": "curator", "soul_id": "TestSoul"}
+    category = store.memory_category_repo.get_or_create_category(
+        name="Travel", description="Trips", embedding=[1., 0.], user_data=scope,
+    )
+    maps = store.memory_category_repo.get_or_create_category(
+        name="Maps", description="Navigation", embedding=[0., 1.], user_data=scope,
+    )
+    old, later, pending, ordinary = [
+        store.memory_item_repo.create_item(memory_type="knowledge", summary=text, embedding=vec, user_data=scope)
+        for text, vec in [("First stop", [0., 1.]), ("Next stop", [1., 0.]),
+                          ("Bought a map", [1., 0.]), ("Ferry hours", [.8, .2])]
+    ]
+    category.summary = f"The route [M{old.memory_ref}]"
+    for item in (old, pending):
+        store.category_item_repo.link_item_category(item.id, category.id, scope)
+    store.category_item_repo.link_item_category(pending.id, maps.id, scope)
+    store.triple_repo.add(_triple(old.id, "evolved_into", later.id), user_data=scope)
+    mixin = RetrieveMixin()
+    mixin.retrieve_config = RetrieveConfig(item={"top_k": 1, "fts_enabled": False})
+    mixin._select_embedding_client = lambda _ctx: SimpleNamespace(embed=AsyncMock(return_value=[[1., 0.]]))
+    mixin.extract_memory_refs = DossierMixin.extract_memory_refs
+    mixin._select_chat_client = lambda _ctx: object()
+    mixin._model_dump_without_embeddings = lambda row: row.model_dump(exclude={"embedding"})
+    prompts = []
+
+    async def decide(*_args, **kwargs):
+        prompts.append(kwargs["retrieved_content"])
+        return True, "route", f"<memory_refs>[M{pending.memory_ref}]</memory_refs>"
+
+    mixin._decide_if_retrieval_needed = decide
+    pool = {category.id: category, maps.id: maps}
+
+    async def retrieve():
+        state = await mixin._rag_category_sufficiency({
+            "needs_retrieval": True, "new_message": "route", "context_queries": [],
+            "category_pool": pool, "category_hits": [(category.id, .9), (maps.id, .8)],
+            "store": store, "where": scope,
+        }, None)
+        await mixin._rag_recall_items(state, None)
+        return mixin._rag_build_context(state, None)["response"]
+
+    response = await retrieve()
+    assert "Memories since my last revision" in prompts[-1]
+    for item in (old, pending, later):
+        assert prompts[-1].count(item.summary) == 1
+    assert [row["id"] for row in response["items"]] == [ordinary.id]
+    assert pool[category.id] is category
+    with store._sessions.session() as session, session.begin():
+        store.category_item_repo.mark_reviewed(
+            category.id, {old.id, pending.id}, scope, reviewed_at=datetime.now(UTC), session=session,
+        )
+    response = await retrieve()
+    assert later.summary not in prompts[-1]
+    assert pending.summary in response["categories"][1]["summary"]
+    with store._sessions.session() as session, session.begin():
+        store.category_item_repo.mark_reviewed(
+            maps.id, {pending.id}, scope, reviewed_at=datetime.now(UTC), session=session,
+        )
+    await retrieve()
+    assert "Memories since my last revision" not in prompts[-1]
+    assert later.summary not in prompts[-1] and pending.summary not in prompts[-1]
 
 
 @pytest.mark.asyncio
