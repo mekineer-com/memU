@@ -2011,7 +2011,8 @@ def test_graph_update_memory_summary_embeds_before_history_update(monkeypatch, t
     ) == []
     assert store.memory_category_repo.list_categories(scope)[dossier.id].summary == dossier.summary
     corrected_relation = store.category_item_repo.list_relations({**scope, "item_id": item.id})[0]
-    assert (corrected_relation.updated_at.replace(tzinfo=UTC) == saved.updated_at) is current
+    assert corrected_relation.atomic_pending is current
+    assert corrected_relation.updated_at == relation.updated_at
     assert corrected_relation.reviewed_at == relation.updated_at
     with store._sessions.engine.connect() as conn:
         row = conn.exec_driver_sql(
@@ -2480,7 +2481,8 @@ def test_category_graph_projection_exposes_canonical_dossier_state():
     assert pending[f"category:{active.id}"]["category_kind"] == "topic"
 
 
-def test_atomic_filing_tracks_the_experience_day_not_save_time():
+@pytest.mark.parametrize("segment", [None, "previous-segment"])
+def test_atomic_filing_tracks_the_experience_day_not_save_time(segment):
     service = MemoryService(
         database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
         user_config={"model": GraphScope},
@@ -2491,7 +2493,7 @@ def test_atomic_filing_tracks_the_experience_day_not_save_time():
         name="Workshop", description="Workshop", embedding=[0.1], user_data=scope, kind="topic",
     )
     item = store.memory_item_repo.create_item(
-        memory_type="knowledge", summary="A new bench", embedding=[0.1], user_data=scope,
+        memory_type="knowledge", summary="A new bench", embedding=[0.1], user_data=scope, segment_id=segment,
     )
     def file():
         _review_category_membership(service, category.id, item.id, attached=True,
@@ -2507,6 +2509,43 @@ def test_atomic_filing_tracks_the_experience_day_not_save_time():
         assert bool(service.list_due_dossiers(scope, segment_ids=["new"], include_reviewed_changes=True)) is due
         assert bool(store.memory_item_repo.get_item(item.id).extra.get("atomic_pending")) is due
     assert store.memory_item_repo.get_item(item.id).approved_at is None
+    asyncio.run(service.graph_update_memory_summary(item.id, day=datetime(2025, 1, 2).date(), where=scope))
+    _review_category_membership(service, category.id, item.id, attached=False,
+                                expected_displayed_summary="Workshop", where=scope)
+    file()
+    assert service.list_due_dossiers(scope, segment_ids=["next"], include_reviewed_changes=True)
+
+
+@pytest.mark.parametrize("pending", ["progression", "merge"])
+def test_redating_does_not_consume_independent_review(pending):
+    service = MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
+        user_config={"model": GraphScope},
+    )
+    store = service.database
+    scope = {"user_id": "owner", "soul_id": "fictional"}
+    first, later = [store.memory_item_repo.create_item(
+        memory_type="knowledge", summary=label, embedding=[0.1], user_data=scope,
+        happened_at=datetime(2025, 1, 1),
+    ) for label in ("Garden", "Orchard")]
+    category = store.memory_category_repo.get_or_create_category(
+        name="Plants", description="Plants", embedding=[0.1], user_data=scope, kind="topic",
+    )
+    store.memory_category_repo.update_category(category_id=category.id, summary=f"Garden [M{first.memory_ref}].")
+    rel = store.category_item_repo.link_item_category(first.id, category.id, scope)
+    with store._sessions.session() as session, session.begin():
+        store.category_item_repo.mark_reviewed(category.id, {first.id}, scope,
+                                               reviewed_at=rel.updated_at, session=session)
+    if pending == "merge":
+        store.category_item_repo.link_item_category(later.id, category.id, scope)
+        store.memory_item_repo.update_item(item_id=later.id, merged_into=first.id)
+    else:
+        service.graph_set_memory_link(action="add", relation="evolved_into", from_ref=first.memory_ref,
+                                      to_ref=later.memory_ref, where=scope)
+    assert service.list_due_dossiers(scope)
+    asyncio.run(service.graph_update_memory_summary(first.id, day=None, where=scope))
+    assert service.list_due_dossiers(scope)
+    assert store.category_item_repo.list_relations(scope)[0].reviewed_at == rel.updated_at
 
 
 def test_graph_category_membership_is_atomic_idempotent_and_citation_guarded():

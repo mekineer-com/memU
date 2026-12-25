@@ -74,6 +74,23 @@ def test_round_trip_and_replay_from_both_ends(service, relation):
     assert service.database.memory_item_repo.list_items(SCOPE) == {left.id: left, right.id: right}
 
 
+async def test_search_includes_links_outside_the_page_without_the_other_text(service):
+    left = memory(service, day="2025-05-10")
+    right = service.database.memory_item_repo.create_item(
+        memory_type="knowledge", summary="Another place", embedding=[1, 0], user_data=SCOPE,
+        happened_at=datetime(2025, 6, 12),
+    )
+    link(service, "evolved_into", left, right)
+    link(service, "evokes", right, left)
+    for query, hit in [("orchard", left), ("place", right), ("[M1]", left)]:
+        result = await service.graph_search(query, where=SCOPE, mode="keyword", limit=1)
+        node, = result["nodes"]
+        assert node["memory_ref"] == hit.memory_ref
+        assert node["memory_links"] == service.graph_memory(hit.id, where=SCOPE)["memory_links"]
+        assert len(node["memory_links"]) == 2
+        assert all(set(edge) == {"from", "relation", "to", "day"} for edge in node["memory_links"])
+
+
 def test_progression_branches_cycles_and_historical_marker(service):
     first, later, other, end = [memory(service, day=day) for day in ("2025-05-10", "2025-05-10", None, "2025-06-02")]
     with service.database._sessions.session() as session, session.begin():

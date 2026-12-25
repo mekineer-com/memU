@@ -843,7 +843,7 @@ WHERE version = 1 AND model IN ({placeholders})
                     relation.updated_at = now
                     session.add(relation)
                 else:
-                    if relation.reviewed_at is None or (
+                    if relation.atomic_pending or relation.reviewed_at is None or (
                         (relation.updated_at if relation.updated_at.tzinfo is not None else relation.updated_at.replace(tzinfo=UTC))
                         > (relation.reviewed_at if relation.reviewed_at.tzinfo is not None else relation.reviewed_at.replace(tzinfo=UTC))
                     ):
@@ -1067,19 +1067,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
             self._refresh_dossier_evidence(row, session)
         if summary is not None or memory_type is not None:
             self._fts_upsert(session, item_id, row.summary, row.memory_type)
-        if current:
-            memberships = self._sqla_models.CategoryItem
-            session.exec(
-                update(memberships)
-                .where(memberships.item_id == item_id)
-                .values(updated_at=row.updated_at)
-            )
-        elif day_changed and not row.segment_id and not row.resource_id:
-            # Redating a manual memory back into the past cancels only its own review.
+        if reconsider:
+            # The review clock also covers merges and later developments.
+            # Redating an edit can cancel its own work, not theirs.
             memberships = self._sqla_models.CategoryItem
             session.exec(
                 update(memberships).where(memberships.item_id == item_id)
-                .values(reviewed_at=row.updated_at)
+                .values(atomic_pending=current)
             )
         return self._to_memory_item(row)
 

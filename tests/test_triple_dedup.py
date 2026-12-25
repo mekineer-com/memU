@@ -271,6 +271,69 @@ async def test_change_recall_prioritizes_latest_without_retiring_earlier(store, 
 
 
 @pytest.mark.asyncio
+async def test_graph_quota_skips_trimmed_intermediate_not_latest_changes(store):
+    scope = {"user_id": "fictional-route", "soul_id": "TestSoul"}
+    start, next_stop, fork, east, west, old, new = [
+        store.memory_item_repo.create_item(
+            memory_type="profile", summary=name, user_data=scope,
+            embedding=[1., 0.] if name in {"Start", "Old"} else [0., 1.],
+        )
+        for name in ("Start", "Next", "Fork", "East", "West", "Old", "New")
+    ]
+    for target in (next_stop, fork):
+        store.triple_repo.add(_triple(start.id, "evokes", target.id), user_data=scope)
+    for source, target in ((start, next_stop), (next_stop, fork), (fork, east), (fork, west), (old, new)):
+        store.triple_repo.add(_triple(source.id, "evolved_into", target.id), user_data=scope)
+    mixin = RetrieveMixin()
+    mixin.retrieve_config = RetrieveConfig(
+        item={"top_k": 2, "ranking": "similarity", "fts_enabled": False}, graph={"max_graph_results": 2},
+    )
+    mixin._model_dump_without_embeddings = lambda row: row.model_dump(exclude={"embedding"})
+    state = await mixin._rag_recall_items({
+        "needs_retrieval": True, "proceed_to_items": True, "new_message": "trip",
+        "active_query": "trip", "query_vector": [1., 0.], "store": store, "where": scope,
+    }, None)
+    items = mixin._rag_build_context(state, None)["response"]["items"]
+    by_id = {item["id"]: item for item in items}
+    assert set(by_id) == {start.id, next_stop.id, old.id, new.id}
+    assert by_id[start.id]["evolved_into"][0]["id"] == next_stop.id
+    assert by_id[old.id]["evolved_into"][0]["id"] == new.id
+    assert {row["summary"] for row in by_id[next_stop.id]["evolved_into"]} == {east.summary, west.summary}
+
+
+@pytest.mark.parametrize("merged_citation", [False, True])
+def test_dossier_updates_follow_replaced_memory(store, merged_citation):
+    scope = {"user_id": f"fictional-dossier-{merged_citation}", "soul_id": "TestSoul"}
+    category = store.memory_category_repo.get_or_create_category(
+        name="Travel", description="Trips", embedding=[1., 0.], user_data=scope,
+    )
+    original, keeper, latest = [
+        store.memory_item_repo.create_item(memory_type="profile", summary=name, embedding=[1., 0.], user_data=scope)
+        for name in ("Original claim", "Stayed in the hills", "Moved to the coast")
+    ]
+    if merged_citation:
+        category.summary = f"Trip [M{original.memory_ref}]"
+        store.memory_item_repo.update_item(item_id=original.id, merged_into=keeper.id)
+    else:
+        category.summary = "Trip"
+        store.category_item_repo.link_item_category(original.id, category.id, scope)
+        store.triple_repo.add(_triple(original.id, "superseded_by", keeper.id), user_data=scope)
+    store.triple_repo.add(_triple(keeper.id, "evolved_into", latest.id), user_data=scope)
+    mixin = RetrieveMixin()
+    mixin.extract_memory_refs = DossierMixin.extract_memory_refs
+    summaries = {category.id: category.summary}
+    shown = mixin._append_dossier_updates({"store": store, "where": scope}, summaries, {category.id: category})
+    text = summaries[category.id]
+    assert f"[M{keeper.memory_ref}] evolved_into [M{latest.memory_ref}]" in text
+    if merged_citation:
+        assert "superseded_by" not in text
+    else:
+        assert f"[M{original.memory_ref}] superseded_by [M{keeper.memory_ref}]" in text
+    assert original.summary not in text and keeper.summary in text and latest.summary in text
+    assert shown == {keeper.id: keeper.memory_ref, latest.id: latest.memory_ref}
+
+
+@pytest.mark.asyncio
 async def test_cited_changes_reach_turn_even_when_dossier_seems_sufficient(store):
     scope = {"user_id": "garden-visitor", "soul_id": "TestSoul"}
     duplicate, wrong, old, new = [

@@ -160,32 +160,22 @@ def _apply_connections(
     cited = _cited_memory_refs(store, scope, session=session) if any(
         tag == "merged_into" for _, tag, _ in pairs
     ) else set()
-    decisions = []
+    corrections = {}
+    keepers = defaultdict(set)
+    links = []
     for a, tag, b in pairs:
-        if tag == "merged_into" and fresh[a].memory_ref in cited:
-            if fresh[b].memory_ref in cited:
-                continue
-            a, b = b, a
-        decisions.append((a, tag, b))
+        if tag == "superseded_by":
+            corrections.setdefault(a, b)
+        elif tag == "merged_into":
+            if fresh[a].memory_ref in cited:
+                if fresh[b].memory_ref in cited:
+                    continue
+                a, b = b, a
+            keepers[a].add(b)
+        else:
+            links.append((a, tag, b))
 
-    # One retirement per memory. A cycle would leave no surviving claim.
-    successors = defaultdict(set)
-    for a, tag, b in decisions:
-        if tag in ("merged_into", "superseded_by"):
-            successors[a].add(b)
-
-    retired = set()
-    merges = {}
-    order = TopologicalSorter()
-    for a, tag, b in decisions:
-        if tag in ("merged_into", "superseded_by"):
-            if len(successors[a]) != 1 or _reaches(successors, b, a):
-                continue
-        if tag == "merged_into":
-            # Apply A -> B before B -> C so transferred dossier evidence is rechecked.
-            merges[a] = b
-            order.add(b, a)
-            continue
+    def save(a: str, tag: str, b: str) -> None:
         store.triple_repo.add(
             Triple(
                 subject_id=a, subject_kind="memory", predicate=tag, object_id=b, object_kind="memory",
@@ -194,14 +184,41 @@ def _apply_connections(
             ),
             user_data=scope, session=session,
         )
-        if tag == "superseded_by":
-            retired.add(a)
 
-    if merges:
-        # Include changes proposed in this reply and changes whose endpoints moved.
-        progression = defaultdict(set)
+    # The first correction wins over merges. Correction cycles have no surviving claim.
+    successors = {a: {b} for a, b in corrections.items()}
+    retired = set()
+    progression = defaultdict(set)
+    for a, b in corrections.items():
+        if _reaches(successors, b, a):
+            continue
+        save(a, "superseded_by", b)
+        retired.add(a)
+        # Proposed links can still name either side of a corrected endpoint.
+        progression[a].add(b)
+        progression[b].add(a)
+
+    keepers = {a: targets for a, targets in keepers.items() if a not in corrections and len(targets) == 1}
+    if keepers or any(tag == "evolved_into" for _, tag, _ in links):
         for a, _, b in store.triple_repo.resolved_memory_edges(["evolved_into"], scope, session=session):
             progression[a].add(b)
+    for a, tag, b in links:
+        if tag == "evolved_into":
+            if _reaches(progression, b, a):
+                continue
+            progression[a].add(b)
+        save(a, tag, b)
+
+    if keepers:
+        merges = {}
+        order = TopologicalSorter()
+        for a, targets in keepers.items():
+            b, = targets
+            if _reaches(keepers, b, a):
+                continue
+            # Apply A -> B before B -> C so transferred dossier evidence is rechecked.
+            merges[a] = b
+            order.add(b, a)
         for redundant_id in order.static_order():
             if redundant_id not in merges:
                 continue

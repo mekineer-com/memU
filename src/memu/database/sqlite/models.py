@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 import pendulum
 from pydantic import BaseModel
-from sqlalchemy import JSON, Float, Integer, LargeBinary, MetaData, String, Text
+from sqlalchemy import JSON, Boolean, Float, Integer, LargeBinary, MetaData, String, Text
 from sqlmodel import Column, DateTime, Field, Index, SQLModel, func
 
 from memu.database.models import (
@@ -140,6 +140,7 @@ class SQLiteCategoryItemModel(SQLiteBaseModelMixin, CategoryItem):
     item_id: str = Field(sa_column=Column(String, nullable=False))
     category_id: str = Field(sa_column=Column(String, nullable=False))
     reviewed_at: datetime | None = Field(default=None, sa_column=Column(DateTime, nullable=True))
+    atomic_pending: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, server_default="0"))
 
     __table_args__ = (Index("idx_category_items_unique", "item_id", "category_id", unique=True),)
 

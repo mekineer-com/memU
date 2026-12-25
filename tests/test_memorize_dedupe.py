@@ -159,6 +159,71 @@ async def test_mixed_decisions_stale_endpoints_and_progression_protection(store)
     assert len(store.memory_item_repo.list_items(SCOPE)) == 6
 
 
+@pytest.mark.parametrize("decisions", [
+    '<superseded_by wrong="[M1]" correct="[M3]"/><superseded_by wrong="[M1]" correct="[M2]"/>',
+    '<merged_into duplicate="[M1]" keep="[M2]"/><superseded_by wrong="[M1]" correct="[M3]"/>',
+], ids=["two-corrections", "merge-before-correction"])
+async def test_first_correction_wins_but_competing_merges_still_skip(store, decisions):
+    wrong, copy, correct, ambiguous = [add(store, f"Orchard {n}") for n in range(4)]
+    await compare(store, [copy, correct, ambiguous], f"""<connections>
+        {decisions}
+        <merged_into duplicate="[M4]" keep="[M2]"/>
+        <merged_into duplicate="[M4]" keep="[M3]"/>
+    </connections>""")
+    edge, = store.triple_repo.get_edges_from(wrong.id, "superseded_by", where=SCOPE)
+    assert edge.object_id == correct.id
+    assert set(store.memory_item_repo.list_items(SCOPE)) == {copy.id, correct.id, ambiguous.id}
+
+
+@pytest.mark.parametrize("tag,source,target", [
+    ("superseded_by", "wrong", "correct"), ("merged_into", "duplicate", "keep"),
+])
+async def test_circular_retirements_keep_all_memories_active(store, tag, source, target):
+    rows = [add(store, f"Garden {n}") for n in range(3)]
+    decisions = "".join(
+        f'<{tag} {source}="[M{a}]" {target}="[M{b}]"/>' for a, b in ((1, 2), (2, 3), (3, 1))
+    )
+    await compare(store, rows, f"<connections>{decisions}</connections>")
+    assert set(store.memory_item_repo.list_items(SCOPE)) == {row.id for row in rows}
+
+
+async def test_compare_skips_only_cycle_closing_progression(store):
+    a, b, c, d = [add(store, f"Garden {n}") for n in range(4)]
+    await compare(store, [a, b, c, d], """<connections>
+        <evolved_into earlier="[M1]" later="[M2]"/>
+        <evolved_into earlier="[M2]" later="[M3]"/>
+        <evolved_into earlier="[M3]" later="[M1]"/>
+        <evolved_into earlier="[M1]" later="[M4]"/>
+    </connections>""")
+    assert set(store.triple_repo.resolved_memory_edges(["evolved_into"], SCOPE)) == {
+        (a.id, "evolved_into", b.id), (b.id, "evolved_into", c.id), (a.id, "evolved_into", d.id),
+    }
+
+
+async def test_progression_check_resolves_both_stored_and_proposed_endpoints_after_corrections(store):
+    a, b, c, d = [add(store, f"Garden {n}") for n in range(4)]
+    await compare(store, [a, b], """<connections>
+        <evolved_into earlier="[M1]" later="[M2]"/>
+    </connections>""")
+    await compare(store, [c, d], """<connections>
+        <evolved_into earlier="[M3]" later="[M1]"/>
+        <superseded_by wrong="[M2]" correct="[M3]"/>
+        <superseded_by wrong="[M3]" correct="[M4]"/>
+    </connections>""")
+    assert set(store.memory_item_repo.list_items(SCOPE)) == {a.id, d.id}
+    assert store.triple_repo.resolved_memory_edges(["evolved_into"], SCOPE) == [(a.id, "evolved_into", d.id)]
+
+
+async def test_correction_is_not_vetoed_by_a_cycle_in_existing_progressions(store):
+    a, b, c = [add(store, f"Garden {n}") for n in range(3)]
+    await compare(store, [a, b, c], """<connections>
+        <evolved_into earlier="[M1]" later="[M2]"/>
+        <evolved_into earlier="[M2]" later="[M3]"/>
+    </connections>""")
+    await compare(store, [c], '<connections><superseded_by wrong="[M3]" correct="[M1]"/></connections>')
+    assert set(store.memory_item_repo.list_items(SCOPE)) == {a.id, b.id}
+
+
 async def test_checkpoint_rolls_back_comparison_and_retry_can_commit(store):
     rows = [add(store, f"Plant {i}") for i in range(4)]
     reply = """<connections>

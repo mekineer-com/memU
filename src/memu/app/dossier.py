@@ -64,7 +64,7 @@ def _timestamp(value: datetime) -> float:
 
 
 def _membership_needs_review(relation: CategoryItem) -> bool:
-    return relation.reviewed_at is None or _timestamp(relation.updated_at) > _timestamp(relation.reviewed_at)
+    return relation.atomic_pending or relation.reviewed_at is None or _timestamp(relation.updated_at) > _timestamp(relation.reviewed_at)
 
 
 def _item_time(item: MemoryItem) -> datetime:
@@ -538,7 +538,7 @@ class DossierMixin:
                 and (_membership_needs_review(relation) or relation.item_id in inactive_ids)
                 and (evidence_ids is None or relation.item_id in evidence_ids or (
                     include_reviewed_changes and (
-                        relation.item_id in inactive_ids or relation.reviewed_at is not None
+                        relation.atomic_pending or relation.item_id in inactive_ids or relation.reviewed_at is not None
                         or not linked_items[relation.item_id].segment_id
                     )
                 ))
@@ -670,7 +670,7 @@ class DossierMixin:
             "change_tokens": sorted(lineage.changes(roots, set()).items()),
             "category_updated_at": category.updated_at,
             "relation_tokens": sorted(
-                (relation.id, relation.created_at, relation.updated_at, relation.reviewed_at) for relation in relations
+                (relation.id, relation.created_at, relation.updated_at, relation.reviewed_at, relation.atomic_pending) for relation in relations
             ),
             "linked_item_ids": sorted(linked_items),
             "linked_inactive_item_ids": sorted(linked_inactive_ids),
@@ -750,7 +750,7 @@ class DossierMixin:
             "dossier": anchor,
             "category_updated_at": anchor.updated_at,
             "relation_tokens": sorted(
-                (relation.id, relation.created_at, relation.updated_at, relation.reviewed_at) for relation in relations
+                (relation.id, relation.created_at, relation.updated_at, relation.reviewed_at, relation.atomic_pending) for relation in relations
             ),
             "linked_item_ids": sorted(linked_items),
             "linked_inactive_item_ids": sorted(linked_inactive_ids),
@@ -932,7 +932,7 @@ class DossierMixin:
             for item in shown_items.values()
         )
         current_relation_tokens = sorted(
-            (relation.id, relation.created_at, relation.updated_at, relation.reviewed_at) for relation in relations
+            (relation.id, relation.created_at, relation.updated_at, relation.reviewed_at, relation.atomic_pending) for relation in relations
         )
         stale = (
             current.updated_at != bundle["category_updated_at"]

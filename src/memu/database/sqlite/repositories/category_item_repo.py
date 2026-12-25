@@ -77,6 +77,7 @@ class SQLiteCategoryItemRepo(SQLiteRepoBase, CategoryItemRepo):
                 created_at=row.created_at,
                 updated_at=row.updated_at,
                 reviewed_at=row.reviewed_at,
+                atomic_pending=row.atomic_pending,
             )
             result.append(rel)
 
@@ -88,6 +89,7 @@ class SQLiteCategoryItemRepo(SQLiteRepoBase, CategoryItemRepo):
         category_id: str,
         user_data: dict[str, Any],
         session: Any | None = None,
+        atomic_pending: bool | None = None,
     ) -> CategoryItem:
         """Create a link between an item and a category.
 
@@ -106,6 +108,7 @@ class SQLiteCategoryItemRepo(SQLiteRepoBase, CategoryItemRepo):
                     category_id=category_id,
                     user_data=user_data,
                     session=session,
+                    atomic_pending=atomic_pending,
                 )
                 session.commit()
                 return rel
@@ -130,6 +133,7 @@ class SQLiteCategoryItemRepo(SQLiteRepoBase, CategoryItemRepo):
                 created_at=existing.created_at,
                 updated_at=existing.updated_at,
                 reviewed_at=existing.reviewed_at,
+                atomic_pending=existing.atomic_pending,
             )
             return rel
 
@@ -140,6 +144,8 @@ class SQLiteCategoryItemRepo(SQLiteRepoBase, CategoryItemRepo):
             category_id=category_id,
             created_at=now,
             updated_at=now,
+            reviewed_at=now if atomic_pending is not None else None,
+            atomic_pending=bool(atomic_pending),
             **user_data,
         )
         session.add(row)
@@ -153,6 +159,7 @@ class SQLiteCategoryItemRepo(SQLiteRepoBase, CategoryItemRepo):
             created_at=row.created_at,
             updated_at=row.updated_at,
             reviewed_at=row.reviewed_at,
+            atomic_pending=row.atomic_pending,
             **user_data,
         )
         return rel
@@ -206,7 +213,7 @@ class SQLiteCategoryItemRepo(SQLiteRepoBase, CategoryItemRepo):
         session.exec(
             update(self._category_item_model)
             .where(*filters, self._category_item_model.item_id.in_(item_ids))
-            .values(reviewed_at=reviewed_at)
+            .values(reviewed_at=reviewed_at, atomic_pending=False)
         )
 
 __all__ = ["SQLiteCategoryItemRepo"]

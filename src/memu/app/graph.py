@@ -467,27 +467,32 @@ class GraphMixin:
                 for row in successors.values() if row.memory_ref is not None
             }
         elif item.memory_ref is not None:
-            edges = [
-                (left, relation, right)
-                for left, relation, right in store.triple_repo.resolved_memory_edges(
-                    [*SEMANTIC_PREDICATES, "evolved_into", "part_of"], where,
-                )
-                if item.id in (left, right)
-            ]
-            if edges:
-                ids = {mid for left, _, right in edges for mid in (left, right)} - {item.id}
-                others = store.memory_item_repo.list_items_by_ids(ids, _visible_memories(where))
-                for left, relation, right in edges:
-                    other = others.get(right if left == item.id else left)
-                    if other is None or other.memory_ref is None:
-                        continue
-                    node["memory_links"].append({
-                        "from": item.memory_ref if left == item.id else other.memory_ref,
-                        "relation": relation,
-                        "to": item.memory_ref if right == item.id else other.memory_ref,
-                        "day": other.happened_at.date().isoformat() if other.happened_at else None,
-                    })
+            self._attach_memory_links([node], where)
         return node
+
+    def _attach_memory_links(self, nodes: list[dict[str, Any]], where: Mapping[str, Any] | None) -> None:
+        hits = {node["memory_id"]: node for node in nodes if node.get("memory_ref")}
+        if not hits:
+            return
+        store = self._get_database()
+        edges = store.triple_repo.resolved_memory_edges([*SEMANTIC_PREDICATES, "evolved_into", "part_of"], where)
+        # Neighbors may be outside the search page or date range.
+        pairs = [(mid, other, relation, mid == left) for left, relation, right in edges
+                 for mid, other in ((left, right), (right, left)) if mid in hits]
+        if not pairs:
+            return
+        others = store.memory_item_repo.list_items_by_ids({p[1] for p in pairs}, _visible_memories(where))
+        for mid, other_id, relation, outgoing in pairs:
+            other = others.get(other_id)
+            if other is None or other.memory_ref is None:
+                continue
+            node = hits[mid]
+            node.setdefault("memory_links", []).append({
+                "from": node["memory_ref"] if outgoing else other.memory_ref,
+                "relation": relation,
+                "to": other.memory_ref if outgoing else node["memory_ref"],
+                "day": other.happened_at.date().isoformat() if other.happened_at else None,
+            })
 
     def graph_set_memory_link(
         self, *, action: str, relation: str, from_ref: int, to_ref: int, where: Mapping[str, Any],
@@ -1150,11 +1155,10 @@ class GraphMixin:
                     f"remove {self.format_memory_ref(item.memory_ref)} from dossier text first"
                 )
             if attached:
-                link = store.category_item_repo.link_item_category(memory_id, category_id, scope, session=session)
-                if not atomic_current(session, item.happened_at, scope):
-                    store.category_item_repo.mark_reviewed(
-                        category_id, {memory_id}, scope, reviewed_at=link.updated_at, session=session,
-                    )
+                store.category_item_repo.link_item_category(
+                    memory_id, category_id, scope, session=session,
+                    atomic_pending=atomic_current(session, item.happened_at, scope),
+                )
             else:
                 store.category_item_repo.unlink_item_category(
                     memory_id, category_id, scope, session=session
@@ -2071,6 +2075,7 @@ class GraphMixin:
                 nodes.append(node)
         nodes.sort(key=lambda node: node.get("score", 0.0), reverse=True)
         nodes = nodes[:limit]
+        self._attach_memory_links(nodes, scope)
         return {"nodes": nodes, "limit": limit, "count": len(nodes)}
 
     def graph_recent(

@@ -110,6 +110,34 @@ def add_memory_changes(
             })
 
 
+def _trim_graph_results(items: list[dict[str, Any]], seeds: int, limit: int) -> None:
+    # Reserve graph slots for updates before entity/association hits.
+    updates = {new["id"] for it in items[:seeds] for new in it.get("evolved_into", [])}
+    ranked = sorted(items[seeds:], key=lambda it: (
+        it["id"] not in updates, not it.get("evolved_into"),
+    ))
+    items[seeds:] = ranked[:limit]
+
+    # Inline successors are shallow. Bypass discarded intermediates on every branch.
+    skipped = {it["id"]: it["evolved_into"] for it in ranked[limit:] if it.get("evolved_into")}
+    if not skipped:
+        return
+    for item in items:
+        if not any(row["id"] in skipped for row in item.get("evolved_into", [])):
+            continue
+        pending = list(reversed(item.pop("evolved_into")))
+        seen = {item["id"]}
+        while pending:
+            row = pending.pop()
+            if row["id"] in seen:
+                continue
+            seen.add(row["id"])
+            if row["id"] in skipped:
+                pending.extend(reversed(skipped[row["id"]]))
+            else:
+                item.setdefault("evolved_into", []).append(row)
+
+
 class RetrieveMixin:
     if TYPE_CHECKING:
         retrieve_config: RetrieveConfig
@@ -445,7 +473,7 @@ class RetrieveMixin:
         store, scope = state["store"], state["where"]
         relations = store.category_item_repo.list_relations({**scope, "category_id__in": list(summaries)})
         pending = {rel.item_id for rel in relations if _membership_needs_review(rel)}
-        members = store.memory_item_repo.list_items_by_ids(pending, scope) if pending else {}
+        members = store.memory_item_repo.list_items_by_ids(pending, scope, include_superseded=True) if pending else {}
         refs = {cid: set(self.extract_memory_refs(text)) for cid, text in summaries.items()}
         lineage = _DossierLineage(store, scope, members, refs=set().union(*refs.values()))
         items = lineage.items
@@ -456,6 +484,7 @@ class RetrieveMixin:
             cited = {mid for mid, item in items.items() if item.memory_ref in refs[cid]}
             due, _ = lineage.citation_review(cited, links, None, set())
             changes = set(lineage.changes(ids | set(due), set()))
+            ids.difference_update(lineage.replacements)
             for mid in cited & lineage.replacements.keys():
                 # A cited duplicate's keeper may itself have been corrected.
                 current, _ = lineage.survivor(mid)
@@ -464,7 +493,7 @@ class RetrieveMixin:
                     original = items[original.merged_into]
                 if current != original.id:
                     changes.add((mid, "superseded_by", current))
-                    changes.update(lineage.changes({current}, set()))
+                changes.update(lineage.changes({current}, set()))
             lines = []
             for old, predicate, new in sorted(changes):
                 if predicate == "evolved_into":
@@ -884,11 +913,7 @@ class RetrieveMixin:
                 items = response["items"]
                 add_memory_changes(items, store, where_filters, limit=limit, pool=items_pool,
                                    dossier_refs=state.get("dossier_refs"))
-                # Reserve graph slots for updates before entity/association hits.
-                updates = {new["id"] for it in items[:seeds] for new in it.get("evolved_into", [])}
-                items[seeds:] = sorted(items[seeds:], key=lambda it: (
-                    it["id"] not in updates, not it.get("evolved_into"),
-                ))[:limit]
+                _trim_graph_results(items, seeds, limit)
                 if state.get("earlier_self"):
                     items.extend(self._materialize_hits([state["earlier_self"]], items_pool))
             lanes = state.get("resource_candidate_lanes") or {}

@@ -24,6 +24,7 @@ class CategoryItemRepo(Protocol):
         category_id: str,
         user_data: dict[str, Any],
         session: Any | None = None,
+        atomic_pending: bool | None = None,
     ) -> CategoryItem: ...
 
     def unlink_item_category(
