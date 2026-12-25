@@ -379,6 +379,40 @@ async def test_route_segment_rejects_required_episode_metadata_without_retry(
 
 
 @pytest.mark.asyncio
+async def test_recalled_yesterday_keeps_its_day_for_episode_and_detail(monkeypatch):
+    service = _service()
+    monkeypatch.setattr(service, "file_category_proposals", lambda **_kwargs: ([], []))
+    client = _RouterStub(json.dumps({"excluded_types": [], "episodes": [{
+        "title": "Paddling", "episode_summary": "Yesterday at the inlet.",
+        "episode_item": "We went paddling.", "day": "2026-01-01", "categories": ["Outdoors"],
+    }]}))
+    _, episodes = await service._route_segment(
+        "We paddled yesterday.", ["knowledge"], llm_client=client, source_days=["2026-01-02"],
+    )
+    def details(day):
+        return service._parse_structured_entries(
+            ["knowledge"], [f"<item><memory><content>The inlet was calm.</content><day>{day}</day></memory></item>"],
+            source_days=["2026-01-02"],
+        )
+    for invalid in ("2026-01-03", "2025-02-29", "20260101", ""):
+        with pytest.raises(ValueError):
+            details(invalid)
+    result = await service._memorize_categorize_items({
+        "segment_plans": [{
+            "resource_url": "memory://inlet", "text": "We paddled yesterday.",
+            "episodes": episodes, "entries": details("2026-01-01"), "segment_id": "chat:0-0",
+            "source_day_happened_at": {"2026-01-02": datetime(2026, 1, 2, 11)},
+            "message_indices": [0], "segment_messages": [],
+        }],
+        "modality": "conversation", "local_path": None, "store": service.database,
+        "user": {"user_id": "TestOwner", "soul_id": "TestSoul"}, "conversation_id": "chat",
+    }, SimpleNamespace())
+    assert {item.memory_type for item in result["items"]} == {"episode", "knowledge"}
+    for item in result["items"]:
+        assert service.database.memory_item_repo.get_item(item.id).happened_at.date().isoformat() == "2026-01-01"
+
+
+@pytest.mark.asyncio
 async def test_persist_plan_uses_short_episode_summary_as_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

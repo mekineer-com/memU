@@ -94,7 +94,7 @@ def render_memory_records(
         render_memory_record(
             item.memory_ref,
             item.memory_type,
-            item.happened_at or item.created_at,
+            item.happened_at,
             item.summary,
             now=now,
             include_relative=include_relative,
@@ -333,14 +333,15 @@ def parse_section_revision(
         raise ValueError("Batch dossier revision does not allow replace")
     normalized_prose = current_prose or "## unlabeled"
     inventory = label_sections(normalized_prose)
-    patches = _parse_patches(children["prose_patches"])
+    first_draft = normalized_prose.strip() == "## unlabeled"
+    patches = _parse_patches(children["prose_patches"], first_draft=first_draft)
     if action == "keep":
         if prose or patches:
             raise ValueError("Keep requires empty prose and no patches")
         return action, current_prose
     if action == "replace":
         if (
-            (inventory is not None and normalized_prose.strip() != "## unlabeled")
+            (inventory is not None and not first_draft)
             or not prose
             or patches
             or label_sections(prose) is None
@@ -393,7 +394,7 @@ def _leaf_text(element: Element) -> str:
     return element.text or ""
 
 
-def _parse_patches(container: Element) -> list[tuple[str, str, str]]:
+def _parse_patches(container: Element, *, first_draft: bool) -> list[tuple[str, str, str]]:
     if container.attrib or (container.text or "").strip():
         raise ValueError("Invalid prose_patches wrapper")
     patches: list[tuple[str, str, str]] = []
@@ -423,8 +424,13 @@ def _parse_patches(container: Element) -> list[tuple[str, str, str]]:
         if action == "remove":
             if body:
                 raise ValueError("Remove patch body must be empty")
-        elif not _is_single_section(body):
-            raise ValueError("Replace and add_after bodies require one complete ## section")
+        else:
+            sections = label_sections(body)
+            if sections is None:
+                raise ValueError("Patch bodies require at least one complete ## section")
+            # The sole placeholder must accommodate both the story and its timeline.
+            if len(sections[1]) > 1 and not (first_draft and action == "replace"):
+                raise ValueError("Only the initial placeholder replacement may contain multiple sections")
         patches.append((ref, action, body))
     return patches
 
@@ -474,11 +480,6 @@ def _parse_decisions(
         missing = pending_refs - decisions.keys()
         raise ValueError(f"Pending memories require decisions: {sorted(missing)}")
     return decisions
-
-
-def _is_single_section(body: str) -> bool:
-    matches = list(_HEADING.finditer(body))
-    return len(matches) == 1 and matches[0].start() == 0
 
 
 def _heading(section: str) -> str:

@@ -1167,8 +1167,8 @@ class MemorizeMixin:
             if not isinstance(source_day_happened_at, Mapping):
                 raise ValueError("episode plan missing source day map")
             for row in raw_episodes:
-                if source_day_happened_at.get(str(row["day"])) is None:
-                    raise ValueError(f"episode day {row['day']!r} is absent from source day map")
+                if persistence._resolve_entry_happened_at(row["day"], source_day_happened_at) is None:
+                    raise ValueError("episode plan missing a dated source")
 
         existing_resource: Resource | None = None
         linked: dict[str, MemoryItem] = {}
@@ -1284,7 +1284,7 @@ class MemorizeMixin:
                 title = str(row["title"]).strip()
                 episode_summary = str(row["summary"]).strip()
                 episode_categories = list(row["categories"])
-                happened_at_value = source_day_happened_at.get(str(row["day"]))
+                happened_at_value = persistence._resolve_entry_happened_at(row["day"], source_day_happened_at)
                 extra_payload: dict[str, Any] = {
                     "episode_item_title": title,
                     "episode_summary": episode_summary,
@@ -1630,7 +1630,7 @@ class MemorizeMixin:
         if not memory_types or not text:
             return []
         client = llm_client or self._select_chat_client(None)
-        return await self._generate_entries_from_text(
+        entries = await self._generate_entries_from_text(
             resource_text=text,
             store=store,
             memory_types=memory_types,
@@ -1646,6 +1646,9 @@ class MemorizeMixin:
             user_id=user_id, soul_name=soul_name,
             input_budget=input_budget,
         )
+        if modality == "image" and source_days and any(entry.memory_date not in source_days for entry in entries):
+            raise ValueError("image memory day must match a source day")
+        return entries
 
     async def _route_segment(
         self,
@@ -1719,16 +1722,14 @@ class MemorizeMixin:
                 episode_categories = list(distinct_categories.values())
                 if not episode_categories:
                     raise ValueError("router categories must contain a non-blank string")
-                day = row.get("day")
-                if not isinstance(day, str) or day.strip() not in source_days:
-                    raise ValueError("router episode day must match a source day")
+                day = persistence.experience_day(row.get("day"), source_days)
                 episodes.append(
                     {
                         "title": title.strip(),
                         "summary": normalized_summary,
                         "item": normalized_item,
                         "categories": episode_categories,
-                        "day": day.strip(),
+                        "day": day,
                     }
                 )
             return routed_types, episodes
@@ -1855,8 +1856,8 @@ class MemorizeMixin:
                 if not content:
                     continue
                 memory_date = str(entry.get("day") or "").strip() or None
-                if source_days and memory_date not in source_days:
-                    raise ValueError("memory day must match a source day")
+                if source_days:
+                    persistence.experience_day(memory_date, source_days)
                 source_role_raw = entry.get("source_role")
                 source_role = None
                 if isinstance(source_role_raw, str):

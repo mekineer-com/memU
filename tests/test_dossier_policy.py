@@ -1340,7 +1340,8 @@ def test_revision_memory_records_are_one_line() -> None:
         memory_type="knowledge",
         summary="First line.\n  Second line.",
         memory_ref=12,
-        created_at=datetime(2026, 7, 18),
+        happened_at=datetime(2026, 7, 18),
+        created_at=datetime(2026, 8, 10),
     )
     assert render_memory_records(
         [item], now=datetime(2026, 8, 18)
@@ -1348,6 +1349,11 @@ def test_revision_memory_records_are_one_line() -> None:
     assert render_memory_records(
         [item], now=datetime(2026, 8, 18), include_relative=False
     ) == "[M12] [knowledge] (2026-07-18) First line. Second line."
+    item.happened_at = None
+    for relative in (True, False):
+        assert render_memory_records(
+            [item], now=datetime(2026, 8, 18), include_relative=relative
+        ) == "[M12] [knowledge] (unknown date) First line. Second line."
 
 
 def test_revision_status_precedence_is_disjoint() -> None:
@@ -1524,6 +1530,21 @@ River keeps a thoughtful daily record [M{refs[pending.id]}]. a<b; R&D.</body></s
     assert result["add_item_ids"] == [pending.id]
     assert result["description"] == "R&D and x < y & care."
     assert result["resulting_prose"].endswith("a<b; R&D.")
+
+    timeline = f"## Timeline\n- 2026-07-18: First entry [M{refs[pending.id]}]."
+    draft = response.replace("</body>", f"\n\n{timeline}</body>")
+    [first] = parse_dossier_revision_batch(draft, [bundle])
+    assert first["resulting_prose"] == result["resulting_prose"] + "\n\n" + timeline
+    for before, after, error in [
+        ("## Daily Care", "Daily Care", "one complete ## section"),
+        ("## Timeline", "## Daily care", "duplicate section headings"),
+        ('ref="S1"', 'ref="S2"', "Unknown prose section"),
+        ("</section>", '</section><section ref="S1" action="remove"/>', "Duplicate prose patch reference"),
+        ('action="replace"', 'action="add_after"', "multiple sections"),
+        ("First entry", "First entry [M999999]", "outside review context"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            parse_dossier_revision_batch(draft.replace(before, after), [bundle])
 
     empty_bundle = dict(bundle)
     empty_bundle.update({

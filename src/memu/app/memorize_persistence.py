@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import mimetypes
+from collections.abc import Callable, Collection, Mapping
+from datetime import date, datetime
 from pathlib import Path
-from collections.abc import Callable, Mapping
 from typing import Any
 
 from memu.database.models import Triple, entity_is_ignored
 
+
+def experience_day(value: Any, source_days: Collection[str]) -> str:
+    day = value.strip() if isinstance(value, str) else ""
+    if not day or date.fromisoformat(day).isoformat() != day or day > max(source_days):
+        raise ValueError("memory day must be YYYY-MM-DD, no later than the last message")
+    return day
 
 
 def _resolve_entry_happened_at(
@@ -15,7 +22,10 @@ def _resolve_entry_happened_at(
 ) -> Any | None:
     if not memory_date or not source_day_happened_at:
         return None
-    return source_day_happened_at.get(memory_date)
+    if memory_date in source_day_happened_at:
+        return source_day_happened_at[memory_date]
+    # A story told today can have happened on a day without any messages.
+    return datetime.fromisoformat(experience_day(memory_date, source_day_happened_at))
 
 
 async def _prepare_resource_with_caption(
