@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from pydantic import BaseModel
 from sqlalchemy import event
@@ -121,6 +123,36 @@ def test_recall_exclusion_precedes_keyword_quota(store: SQLiteStore) -> None:
         exclude_prompt_only=True,
     )
     assert [item_id for item_id, _ in hits] == [nearest.id, lexical.id]
+
+
+def test_salience_ages_from_memory_day_or_save_time(store: SQLiteStore, monkeypatch) -> None:
+    scope = {"user_id": "u", "soul_id": "s"}
+    now = datetime.now(UTC)
+    old, recent, undated = [
+        store.memory_item_repo.create_item(
+            memory_type="knowledge", summary=text, embedding=[1.0, 0.0],
+            user_data=scope, happened_at=day,
+        )
+        for text, day in [
+            ("Learned to sail", now - timedelta(days=60)),
+            ("Learned about the Civil War", now - timedelta(days=1)),
+            ("No date recorded", None),
+        ]
+    ]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+        @classmethod
+        def utcnow(cls):
+            return now.replace(tzinfo=None)
+
+    monkeypatch.setattr("memu.database.vector.datetime", Clock)
+    scores = dict(store.memory_item_repo.vector_search_items([1.0, 0.0], 3, scope, ranking="salience"))
+    assert scores[undated.id] > scores[recent.id] > scores[old.id]
+    assert scores[old.id] == pytest.approx(0.775, abs=0.001)
 
 
 def test_superseded_salience_uses_actual_metadata(store: SQLiteStore, monkeypatch) -> None:

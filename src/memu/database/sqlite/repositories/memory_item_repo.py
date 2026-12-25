@@ -1214,6 +1214,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
                     self._memory_item_model.id,
                     self._memory_item_model.reflection_salience,
                     self._memory_item_model.emotional_intensity,
+                    self._memory_item_model.happened_at,
                     self._memory_item_model.created_at,
                     self._memory_item_model.extra,
                 ).where(self._memory_item_model.id.in_(candidate_ids))
@@ -1228,10 +1229,10 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
                 item_id: (
                     float(sal) if sal is not None else None,
                     float(emo) if emo is not None else None,
-                    cat,
+                    happened.astimezone(UTC) if happened is not None else created.replace(tzinfo=UTC),
                     str((extra or {}).get("model", "")).strip() or None,
                 )
-                for item_id, sal, emo, cat, extra in rows
+                for item_id, sal, emo, happened, created, extra in rows
             }
             models = {m for _, _, _, m in item_meta.values() if m}
             calibration_map = self._load_score_calibration_map(models=models)
@@ -1242,8 +1243,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?)
 
             candidates: list[tuple[str, float, datetime, float | None, float | None, str | None]] = []
             for item_id, score in hits[:vector_k]:
-                sal, emo, cat, model = item_meta.get(item_id, (None, None, datetime.min, None))
-                candidates.append((item_id, score, cat, sal, emo, model))
+                if item_id in item_meta:
+                    sal, emo, when, model = item_meta[item_id]
+                    candidates.append((item_id, score, when, sal, emo, model))
 
             return rerank_by_salience(
                 candidates,
