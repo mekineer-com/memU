@@ -543,16 +543,17 @@ class GraphMixin:
                 for left, predicate, right in links[key]:
                     store.triple_repo.invalidate(left, predicate, right, scope, session=session)
 
-            categories = store.memory_category_repo.list_categories(scope, session=session)
-            memberships = store.category_item_repo.list_relations(
-                {**scope, "item_id__in": list(items)}, session=session,
-            )
-            usages = self._dossier_usages_by_item(items.values(), categories, memberships)
             dossiers = {}
-            for group in usages.values():
-                for usage in group:
-                    if usage["cited"] or usage["id"] not in dossiers:
-                        dossiers[usage["id"]] = {field: usage[field] for field in ("id", "name", "cited")}
+            if changed and relation == "evolved_into":
+                categories = store.memory_category_repo.list_categories(scope, session=session)
+                memberships = store.category_item_repo.list_relations(
+                    {**scope, "item_id__in": list(items)}, session=session,
+                )
+                usages = self._dossier_usages_by_item(items.values(), categories, memberships)
+                for group in usages.values():
+                    for usage in group:
+                        if usage["cited"] or usage["id"] not in dossiers:
+                            dossiers[usage["id"]] = {field: usage[field] for field in ("id", "name", "cited")}
             session.commit()
         return {
             "from": items[key[0]].memory_ref, "relation": relation, "to": items[key[2]].memory_ref,

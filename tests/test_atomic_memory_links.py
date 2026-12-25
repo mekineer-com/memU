@@ -163,7 +163,11 @@ def test_combines_dossier_usages_and_rolls_back_when_write_fails(service, monkey
             link(service, "evokes", left, right)
     result = link(service, "evokes", left, right)
     assert result["changed"]
+    assert result["dossier_usages"] == []
+    result = link(service, "evolved_into", left, right)
+    assert result["changed"]
     assert result["dossier_usages"] == [
         {"id": f"category:{cited.id}", "name": "Garden", "cited": True},
         {"id": f"category:{filed.id}", "name": "Plants", "cited": False},
     ]
+    assert link(service, "evolved_into", left, right)["dossier_usages"] == []
