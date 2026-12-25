@@ -189,6 +189,16 @@ async def test_checkpoint_rolls_back_comparison_and_retry_can_commit(store):
         assert session.connection().exec_driver_sql("SELECT phase FROM test_phase").scalar_one() == "review"
 
 
+async def test_compare_accepts_text_around_xml(store):
+    old, new = add(store, "I kept a garden"), add(store, "I now rent an allotment")
+    await compare(store, [new], 'One change.\n```xml\n<connections>'
+                  '<evolved_into earlier="[M1]" later="[M2]"/></connections>\n```')
+    assert store.triple_repo.resolved_memory_edges(["evolved_into"], SCOPE) == [
+        (old.id, "evolved_into", new.id),
+    ]
+    await compare(store, [new], "No further changes. <connections/>")
+
+
 async def test_no_pair_advances_without_ai_but_unreadable_or_over_budget_does_not(store):
     item = add(store, "Soil")
     checkpoint = Mock()

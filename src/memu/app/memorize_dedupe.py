@@ -12,6 +12,7 @@ from memu.app.dossier_revision import estimate_prompt_tokens
 from memu.app.memorize_speakers import _sanitize_prompt_label
 from memu.database.models import MemoryItem, Triple
 from memu.prompts import DEFAULT_MEMORY_TYPES, compare_memories
+from memu.utils.xml import xml_fragment
 
 _ATTRIBUTES = {
     "merged_into": ("duplicate", "keep"),
@@ -83,12 +84,9 @@ def _render_memories(items: dict[str, MemoryItem], matches: dict[str, list[str]]
 def _parse_connections(
     raw: str, items: dict[str, MemoryItem], matches: dict[str, list[str]],
 ) -> list[_Connection]:
-    text = raw.strip()
-    if text.startswith("```xml") and text.endswith("```"):
-        text = text[6:-3].strip()
     try:
-        root = ElementTree.fromstring(text, forbid_dtd=True)
-    except ElementTree.ParseError as exc:
+        root = ElementTree.fromstring(xml_fragment(raw, "connections"), forbid_dtd=True)
+    except (ValueError, ElementTree.ParseError) as exc:
         raise ValueError("Unreadable Compare response") from exc
     if root.tag != "connections" or root.attrib or (root.text or "").strip() or any(
         (node.tail or "").strip() for node in root
