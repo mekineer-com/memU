@@ -370,6 +370,7 @@ class GraphMixin:
         where: Mapping[str, Any] | None = None,
         include_historical: bool = True,
         include_ignored_mentions: bool = False,
+        include_link_previews: bool = True,
     ) -> dict[str, Any] | None:
         store = self._get_database()
         item_id = str(item_id or "")
@@ -456,10 +457,12 @@ class GraphMixin:
                 for row in successors.values() if row.memory_ref is not None
             }
         elif item.memory_ref is not None:
-            self._attach_memory_links([node], where)
+            self._attach_memory_links([node], where, previews=include_link_previews)
         return node
 
-    def _attach_memory_links(self, nodes: list[dict[str, Any]], where: Mapping[str, Any] | None) -> None:
+    def _attach_memory_links(
+        self, nodes: list[dict[str, Any]], where: Mapping[str, Any] | None, *, previews: bool = False,
+    ) -> None:
         hits = {node["memory_id"]: node for node in nodes if node.get("memory_ref")}
         if not hits:
             return
@@ -482,6 +485,11 @@ class GraphMixin:
                 "to": other.memory_ref if outgoing else node["memory_ref"],
                 "day": other.happened_at.date().isoformat() if other.happened_at else None,
             })
+            if previews:
+                node.setdefault("related_memories", []).append({
+                    "id": f"memory:{other.id}", "memory_ref": other.memory_ref, "summary": other.summary,
+                    "relation": relation, "outgoing": outgoing,
+                })
 
     def graph_set_memory_link(
         self, *, action: str, relation: str, from_ref: int, to_ref: int, where: Mapping[str, Any],
@@ -1762,6 +1770,7 @@ class GraphMixin:
                 node["similar_to"] = cluster_info["similar_to"]
                 node["similarity"] = cluster_info["similarity"]
             pending_items.append(node)
+        self._attach_memory_links(pending_items, where, previews=True)
         citation_items = store.memory_item_repo.list_items(
             where,
             include_superseded=True,
@@ -1957,7 +1966,9 @@ class GraphMixin:
                 resolved = self.resolve_memory_ref(memory_ref, scope)
             except KeyError:
                 return {"nodes": [], "limit": limit, "count": 0}
-            node = self.graph_memory(f"memory:{resolved.id}", where=scope, include_historical=False)
+            node = self.graph_memory(
+                f"memory:{resolved.id}", where=scope, include_historical=False, include_link_previews=False,
+            )
             if node is None:
                 return {"nodes": [], "limit": limit, "count": 0}
             if since_days is not None:

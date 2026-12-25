@@ -74,6 +74,20 @@ def test_round_trip_and_replay_from_both_ends(service, relation):
     assert service.database.memory_item_repo.list_items(SCOPE) == {left.id: left, right.id: right}
 
 
+def test_pending_and_detail_preview_both_directions_including_approved_neighbor(service):
+    left, right = memory(service), memory(service)
+    link(service, "causes", left, right)
+    expected = {"id": f"memory:{right.id}", "memory_ref": 2, "summary": right.summary,
+                "relation": "causes", "outgoing": True}
+    assert service.graph_memory(left.id, where=SCOPE)["related_memories"] == [expected]
+    assert service.graph_memory(right.id, where=SCOPE)["related_memories"] == [
+        {**expected, "id": f"memory:{left.id}", "memory_ref": 1, "outgoing": False}
+    ]
+    service.graph_approve_memory(right.id, where=SCOPE)
+    pending, = service.graph_list_pending(where=SCOPE)["items"]
+    assert pending["related_memories"] == [expected]
+
+
 async def test_search_includes_links_outside_the_page_without_the_other_text(service):
     left = memory(service, day="2025-05-10")
     right = service.database.memory_item_repo.create_item(
@@ -86,6 +100,7 @@ async def test_search_includes_links_outside_the_page_without_the_other_text(ser
         result = await service.graph_search(query, where=SCOPE, mode="keyword", limit=1)
         node, = result["nodes"]
         assert node["memory_ref"] == hit.memory_ref
+        assert "related_memories" not in node
         assert node["memory_links"] == service.graph_memory(hit.id, where=SCOPE)["memory_links"]
         assert len(node["memory_links"]) == 2
         assert all(set(edge) == {"from", "relation", "to", "day"} for edge in node["memory_links"])
