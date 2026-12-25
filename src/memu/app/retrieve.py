@@ -47,6 +47,7 @@ def add_memory_changes(
     *,
     limit: int,
     pool: Mapping[str, Any] | None = None,
+    dossier_refs: Mapping[str, int] | None = None,
 ) -> None:
     """Connect selected memories to their latest state, or one step back on reverse hits."""
     selected = {
@@ -70,7 +71,7 @@ def add_memory_changes(
             if mid in seen:
                 continue
             seen.add(mid)
-            if mid in selected or mid not in forward:
+            if mid in selected or (dossier_refs and mid in dossier_refs) or mid not in forward:
                 pairs.append((seed, mid))
             else:
                 pending.extend(forward[mid])
@@ -86,6 +87,11 @@ def add_memory_changes(
             {mid for pair in pairs for mid in pair}, where, include_embeddings=False,
         )
     for earlier, later in pairs:
+        if dossier_refs and later in dossier_refs and earlier in selected:
+            selected[earlier].setdefault("evolved_into", []).append(
+                {"id": later, "memory_ref": dossier_refs[later]}
+            )
+            continue
         row = pool.get(later)
         if row is None or not _ordinary_memory(row):
             continue
@@ -434,7 +440,7 @@ class RetrieveMixin:
 
     def _append_dossier_updates(
         self, state: WorkflowState, summaries: dict[str, str], categories: dict[str, Any],
-    ) -> set[str]:
+    ) -> dict[str, int]:
         """Show pending evidence in this turn only, before judging sufficiency."""
         store, scope = state["store"], state["where"]
         relations = store.category_item_repo.list_relations({**scope, "category_id__in": list(summaries)})
@@ -443,7 +449,7 @@ class RetrieveMixin:
         refs = {cid: set(self.extract_memory_refs(text)) for cid, text in summaries.items()}
         lineage = _DossierLineage(store, scope, members, refs=set().union(*refs.values()))
         items = lineage.items
-        shown: set[str] = set()
+        shown: dict[str, int] = {}
         for cid, summary in summaries.items():
             links = [rel for rel in relations if rel.category_id == cid]
             ids = {rel.item_id for rel in links if rel.item_id in members and _membership_needs_review(rel)}
@@ -465,10 +471,10 @@ class RetrieveMixin:
                     ids.add(old)
                 ids.add(new)
                 lines.append(f"[M{items[old].memory_ref}] {predicate} [M{items[new].memory_ref}]")
-            records = [items[mid] for mid in ids - shown if _ordinary_memory(items[mid])]
+            records = [items[mid] for mid in ids - shown.keys() if _ordinary_memory(items[mid])]
             if records:
                 lines.append(render_memory_records(sorted(records, key=_item_sort_key), include_relative=False))
-                shown.update(item.id for item in records)
+                shown.update((item.id, item.memory_ref) for item in records)
             if lines:
                 text = summary + "\n\n### Memories since my last revision\n" + "\n".join(lines)
                 summaries[cid] = text
@@ -491,7 +497,7 @@ class RetrieveMixin:
             summaries = {cid: lookup.get(cid) or category_pool[cid].summary or "" for cid, _ in hits}
             if state.get("as_of") is None:
                 category_pool = state["category_pool"] = dict(category_pool)
-                state["dossier_item_ids"] = self._append_dossier_updates(state, summaries, category_pool)
+                state["dossier_refs"] = self._append_dossier_updates(state, summaries, category_pool)
             retrieved_content = self._format_category_content(
                 hits,
                 summaries,
@@ -597,7 +603,7 @@ class RetrieveMixin:
         store = state["store"]
         where_filters = state["where"]
         include_superseded = state.get("as_of") is not None
-        shown = state.get("dossier_item_ids", set())
+        shown = set(state.get("dossier_refs", {}))
         item_filters = {**where_filters, "id__not_in": shown} if shown else where_filters
         items_pool = store.memory_item_repo.list_items(
             item_filters,
@@ -876,7 +882,8 @@ class RetrieveMixin:
                 seeds = state["seed_count"]
                 limit = self.retrieve_config.graph.max_graph_results
                 items = response["items"]
-                add_memory_changes(items, store, where_filters, limit=limit, pool=items_pool)
+                add_memory_changes(items, store, where_filters, limit=limit, pool=items_pool,
+                                   dossier_refs=state.get("dossier_refs"))
                 # Reserve graph slots for updates before entity/association hits.
                 updates = {new["id"] for it in items[:seeds] for new in it.get("evolved_into", [])}
                 items[seeds:] = sorted(items[seeds:], key=lambda it: (

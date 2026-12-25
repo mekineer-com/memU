@@ -377,6 +377,37 @@ async def test_pending_dossier_memories_before_search_and_after_review(store):
 
 
 @pytest.mark.asyncio
+async def test_ordinary_hit_keeps_link_to_update_already_in_dossier(store):
+    scope = {"user_id": "traveler", "soul_id": "TestSoul"}
+    old, new = [store.memory_item_repo.create_item(
+        memory_type="profile", summary=text, embedding=vec, user_data=scope,
+    ) for text, vec in [("I live in Bay", [1., 0.]), ("I moved to Vale", [0., 1.])]]
+    category = store.memory_category_repo.get_or_create_category(
+        name="Home", description="Where I live", embedding=[1., 0.], user_data=scope,
+    )
+    store.category_item_repo.link_item_category(new.id, category.id, scope)
+    store.triple_repo.add(_triple(old.id, "evolved_into", new.id), user_data=scope)
+    mixin = RetrieveMixin()
+    mixin.retrieve_config = RetrieveConfig(item={"top_k": 1, "fts_enabled": False})
+    mixin.extract_memory_refs = DossierMixin.extract_memory_refs
+    mixin._select_chat_client = lambda _ctx: object()
+    mixin._select_embedding_client = lambda _ctx: SimpleNamespace(embed=AsyncMock(return_value=[old.embedding]))
+    mixin._model_dump_without_embeddings = lambda row: row.model_dump(exclude={"embedding"})
+    mixin._decide_if_retrieval_needed = AsyncMock(return_value=(True, "home", ""))
+    state = await mixin._rag_category_sufficiency({
+        "needs_retrieval": True, "new_message": "home", "context_queries": [],
+        "category_pool": {category.id: category}, "category_hits": [(category.id, .9)],
+        "store": store, "where": scope,
+    }, None)
+    await mixin._rag_recall_items(state, None)
+    response = mixin._rag_build_context(state, None)["response"]
+    assert new.summary in response["categories"][0]["summary"]
+    hit, = response["items"]
+    assert hit["id"] == old.id
+    assert hit["evolved_into"] == [{"id": new.id, "memory_ref": new.memory_ref}]
+
+
+@pytest.mark.asyncio
 async def test_relevant_earlier_self_supplements_ordinary_recall_once(store):
     scope = {"user_id": "fictional-artist", "soul_id": "TestSoul"}
     first, second, ordinary = [
