@@ -1,198 +1,31 @@
 from __future__ import annotations
 
-import logging
-import math
-import re
-from collections.abc import Callable, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Mapping
+from graphlib import TopologicalSorter
 from typing import Any
 
-from sqlalchemy import null
+from defusedxml import ElementTree
 
 from memu.app.dossier import DossierMixin
-from memu.database.vector import cosine_similarity
+from memu.app.dossier_revision import estimate_prompt_tokens
+from memu.app.memorize_speakers import _sanitize_prompt_label
+from memu.database.models import MemoryItem, Triple
+from memu.prompts import DEFAULT_MEMORY_TYPES, compare_memories
 
-logger = logging.getLogger(__name__)
-
-
-def _extract_scope_field(
-    scope: Mapping[str, Any],
-    *,
-    keys: Sequence[str],
-) -> tuple[str, str] | None:
-    for key in keys:
-        raw = scope.get(key)
-        if raw is None:
-            continue
-        value = str(raw).strip()
-        if value:
-            return key, value
-    return None
-
-
-def _build_semantic_dedupe_scope(scope: Mapping[str, Any] | None) -> dict[str, str] | None:
-    if not isinstance(scope, Mapping):
-        return None
-    user_field = _extract_scope_field(scope, keys=("user_id",))
-    soul_field = _extract_scope_field(scope, keys=("soul_id",))
-    if user_field is None or soul_field is None:
-        return None
-    _user_key, user_value = user_field
-    _soul_key, soul_value = soul_field
-    return {
-        "user_id": user_value,
-        "soul_id": soul_value,
-    }
-
-
-def _normalize_embedding_vector(embedding: Any) -> list[float] | None:
-    if not isinstance(embedding, Sequence):
-        return None
-    if isinstance(embedding, (str, bytes, bytearray)):
-        return None
-    normalized: list[float] = []
-    for value in embedding:
-        try:
-            normalized.append(float(value))
-        except (TypeError, ValueError):
-            return None
-    return normalized if normalized else None
+_ATTRIBUTES = {
+    "merged_into": ("duplicate", "keep"),
+    "superseded_by": ("wrong", "correct"),
+    "evolved_into": ("earlier", "later"),
+    "conflicts_with": ("between", "and"),
+    "part_of": ("memory", "episode"),
+}
+_Connection = tuple[str, str, str]
 
 
 def _is_merged_item(item: Any) -> bool:
     merged_into = getattr(item, "merged_into", None)
     return isinstance(merged_into, str) and merged_into.strip() != ""
-
-
-def _item_embedding(item: Any) -> list[float] | None:
-    return _normalize_embedding_vector(getattr(item, "embedding", None))
-
-
-async def _dedupe_reembed_for_similarity(
-    *,
-    item: Any,
-    embed_client: Any,
-    cache: dict[str, list[float] | None],
-) -> list[float] | None:
-    item_id = str(getattr(item, "id", "")).strip()
-    summary = str(getattr(item, "summary", "")).strip()
-    cache_key = item_id or summary
-    if not cache_key:
-        return None
-    if cache_key in cache:
-        return cache[cache_key]
-    if not summary:
-        cache[cache_key] = None
-        return None
-
-    try:
-        vectors = await embed_client.embed([summary])
-    except Exception:
-        logger.warning("dedupe: fallback re-embed failed for %s", item_id or "<no-id>", exc_info=True)
-        cache[cache_key] = None
-        return None
-
-    vector: list[float] | None = None
-    if isinstance(vectors, list) and vectors:
-        raw = vectors[0]
-        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
-            normalized: list[float] = []
-            for value in raw:
-                try:
-                    normalized.append(float(value))
-                except (TypeError, ValueError):
-                    normalized = []
-                    break
-            if normalized:
-                vector = normalized
-
-    cache[cache_key] = vector
-    return vector
-
-
-def _summary_len(item: Any) -> int:
-    summary = getattr(item, "summary", "")
-    return len(str(summary).strip())
-
-
-def _choose_survivor_and_redundant(left: Any, right: Any) -> tuple[Any, Any]:
-    left_time = getattr(left, "happened_at", None) or getattr(left, "created_at", None)
-    right_time = getattr(right, "happened_at", None) or getattr(right, "created_at", None)
-    if left_time is not None and right_time is not None:
-        try:
-            if left_time > right_time:
-                return left, right
-            if right_time > left_time:
-                return right, left
-        except TypeError:
-            left_iso = str(getattr(left_time, "isoformat", lambda: left_time)())
-            right_iso = str(getattr(right_time, "isoformat", lambda: right_time)())
-            if left_iso > right_iso:
-                return left, right
-            if right_iso > left_iso:
-                return right, left
-    elif left_time is not None:
-        return left, right
-    elif right_time is not None:
-        return right, left
-
-    left_len = _summary_len(left)
-    right_len = _summary_len(right)
-    if left_len > right_len:
-        return left, right
-    if right_len > left_len:
-        return right, left
-    left_id = str(getattr(left, "id", ""))
-    right_id = str(getattr(right, "id", ""))
-    if left_id <= right_id:
-        return left, right
-    return right, left
-
-
-def _dedupe_summary_tokens(summary: Any) -> set[str]:
-    text = str(summary or "").lower()
-    if not text:
-        return set()
-    stopwords = {
-        "about",
-        "after",
-        "before",
-        "being",
-        "during",
-        "from",
-        "have",
-        "just",
-        "said",
-        "some",
-        "still",
-        "that",
-        "their",
-        "them",
-        "then",
-        "there",
-        "they",
-        "this",
-        "through",
-        "very",
-        "when",
-        "where",
-        "while",
-        "with",
-        "would",
-    }
-    out: set[str] = set()
-    for token in re.findall(r"[a-z0-9]{4,}", text):
-        if token in stopwords:
-            continue
-        out.add(token)
-    return out
-
-
-def _dedupe_source_role(item: Any) -> str | None:
-    raw = getattr(item, "source_role", None)
-    if not isinstance(raw, str):
-        return None
-    value = raw.strip()
-    return value or None
 
 
 def _dedupe_speaker_id(item: Any) -> str | None:
@@ -203,63 +36,6 @@ def _dedupe_speaker_id(item: Any) -> str | None:
     return value or None
 
 
-def _prefilter_dedupe_candidate_ids(
-    *,
-    anchor_id: str,
-    anchor: Any,
-    active_pool: Mapping[str, Any],
-    summary_tokens: Mapping[str, set[str]],
-    token_index: Mapping[str, set[str]],
-    token_freq: Mapping[str, int],
-) -> list[str]:
-    anchor_role = _dedupe_source_role(anchor)
-    anchor_speaker_id = _dedupe_speaker_id(anchor)
-    if anchor_speaker_id is None:
-        return []
-    anchor_tokens = summary_tokens.get(anchor_id) or set()
-    candidate_scores: dict[str, int] = {}
-
-    selected_tokens = sorted(
-        anchor_tokens,
-        key=lambda token: (token_freq.get(token, 0), -len(token), token),
-    )[:4]
-
-    for token in selected_tokens:
-        for candidate_id in token_index.get(token, set()):
-            if candidate_id == anchor_id:
-                continue
-            candidate = active_pool.get(candidate_id)
-            if candidate is None:
-                continue
-            candidate_role = _dedupe_source_role(candidate)
-            candidate_speaker_id = _dedupe_speaker_id(candidate)
-            if anchor_role != candidate_role or anchor.memory_type != candidate.memory_type:
-                continue
-            if anchor_speaker_id != candidate_speaker_id:
-                continue
-            overlap = len(anchor_tokens & (summary_tokens.get(candidate_id) or set()))
-            if overlap <= 0:
-                continue
-            prev = candidate_scores.get(candidate_id, 0)
-            if overlap > prev:
-                candidate_scores[candidate_id] = overlap
-
-    if not candidate_scores:
-        for candidate_id, candidate in active_pool.items():
-            if candidate_id == anchor_id:
-                continue
-            candidate_role = _dedupe_source_role(candidate)
-            candidate_speaker_id = _dedupe_speaker_id(candidate)
-            if anchor_role != candidate_role or anchor.memory_type != candidate.memory_type:
-                continue
-            if anchor_speaker_id != candidate_speaker_id:
-                continue
-            candidate_scores[candidate_id] = 0
-
-    ordered = sorted(candidate_scores.items(), key=lambda row: (-row[1], row[0]))
-    return [candidate_id for candidate_id, _score in ordered[:64]]
-
-
 def _cited_memory_refs(store: Any, scope: Mapping[str, Any], *, session: Any | None = None) -> set[int]:
     return {
         ref
@@ -268,249 +44,228 @@ def _cited_memory_refs(store: Any, scope: Mapping[str, Any], *, session: Any | N
     }
 
 
-async def _prepare_dedupe_merges(
-    state: dict[str, Any],
-    _step_context: Any,
-    *,
-    semantic_dedupe_enabled: bool,
-    semantic_dedupe_similarity_threshold: float,
-    select_embedding_client: Callable[..., Any],
-) -> list[tuple[str, str, Any, Any]]:
-    items = list(state.get("items") or [])
-    state["items"] = items
+def _comparison_set(
+    state: dict[str, Any], scope: dict[str, str],
+) -> tuple[dict[str, MemoryItem], dict[str, list[str]]]:
+    repo = state["store"].memory_item_repo
+    ids = {item.id for item in state["items"]}
+    ordinary = {**scope, "memory_type__in": [*DEFAULT_MEMORY_TYPES, "episode"]}
+    new = repo.list_items_by_ids(ids, ordinary, include_embeddings=True)
+    past_where = {**ordinary, "id__not_in": ids}
+    matches = {}
+    for item in new.values():
+        if not item.embedding or not any(item.embedding):
+            raise ValueError("Compare requires a nonzero memory embedding")
+        hits = repo.vector_search_items(query_vec=item.embedding, top_k=3, where=past_where)
+        matches[item.id] = [hit_id for hit_id, _ in hits]
+    past = repo.list_items_by_ids({mid for group in matches.values() for mid in group}, past_where)
+    return {**new, **past}, matches
 
-    if not semantic_dedupe_enabled:
-        return []
-    if len(items) < 1:
-        return []
 
-    dedupe_scope = _build_semantic_dedupe_scope(state.get("user"))
-    if dedupe_scope is None:
-        return []
+def _render_memories(items: dict[str, MemoryItem], matches: dict[str, list[str]]) -> str:
+    lines = []
+    for item in sorted(items.values(), key=lambda row: (row.id not in matches, row.memory_ref or 0)):
+        mid = item.id
+        ref = DossierMixin.format_memory_ref(item)
+        label = "New" if mid in matches else "Past"
+        day = item.happened_at.date().isoformat() if item.happened_at else "date unknown"
+        source = item.source_role or "unknown"
+        if item.speaker_label:
+            source += f" ({_sanitize_prompt_label(item.speaker_label)})"
+        line = f"{ref} {label} | {day} | {item.memory_type} | {source} | {item.summary}"
+        refs = [DossierMixin.format_memory_ref(items[m]) for m in matches.get(mid, ()) if m in items]
+        if refs:
+            line += " Matches: " + ", ".join(refs)
+        lines.append(line)
+    return "\n".join(lines)
 
-    store = state["store"]
-    active_pool = dict(store.memory_item_repo.list_items(dedupe_scope))
-    if len(active_pool) < 2:
-        return []
-    cited_refs = _cited_memory_refs(store, dedupe_scope)
 
-    new_item_ids: list[str] = []
-    seen_new: set[str] = set()
-    for item in items:
-        item_id = getattr(item, "id", None)
-        if not item_id or item_id in seen_new:
+def _parse_connections(
+    raw: str, items: dict[str, MemoryItem], matches: dict[str, list[str]],
+) -> list[_Connection]:
+    text = raw.strip()
+    if text.startswith("```xml") and text.endswith("```"):
+        text = text[6:-3].strip()
+    try:
+        root = ElementTree.fromstring(text, forbid_dtd=True)
+    except ElementTree.ParseError as exc:
+        raise ValueError("Unreadable Compare response") from exc
+    if root.tag != "connections" or root.attrib or (root.text or "").strip() or any(
+        (node.tail or "").strip() for node in root
+    ):
+        raise ValueError("Expected a Compare connections document")
+    by_ref = {DossierMixin.format_memory_ref(item): item for item in items.values()}
+    pairs: dict[frozenset[str], set[_Connection]] = defaultdict(set)
+    readable = not len(root)
+    for node in root:
+        attrs = _ATTRIBUTES.get(node.tag)
+        if not attrs or node.attrib.keys() != set(attrs) or len(node) or (node.text or "").strip():
             continue
-        seen_new.add(item_id)
-        pool_item = active_pool.get(item_id)
-        if pool_item is None:
+        readable = True
+        left, right = (by_ref.get(node.attrib[key]) for key in attrs)
+        if left is None or right is None or left.id == right.id:
             continue
-        if _item_embedding(pool_item) is None:
+        a, b = left.id, right.id
+        both_new = a in matches and b in matches
+        if not (both_new or b in matches.get(a, ()) or a in matches.get(b, ())):
             continue
-        new_item_ids.append(item_id)
-    if not new_item_ids:
-        return []
-
-    threshold = max(0.0, min(1.0, float(semantic_dedupe_similarity_threshold)))
-    pairs: list[tuple[str, str, Any, Any]] = []
-    dedupe_embed_client: Any | None = None
-    dedupe_embed_cache: dict[str, list[float] | None] = {}
-    summary_tokens: dict[str, set[str]] = {}
-    token_index: dict[str, set[str]] = {}
-    token_freq: dict[str, int] = {}
-
-    for pool_item_id, pool_item in active_pool.items():
-        tokens = _dedupe_summary_tokens(getattr(pool_item, "summary", ""))
-        summary_tokens[pool_item_id] = tokens
-        for token in tokens:
-            token_index.setdefault(token, set()).add(pool_item_id)
-            token_freq[token] = token_freq.get(token, 0) + 1
-
-    for new_item_id in new_item_ids:
-        anchor = active_pool.get(new_item_id)
-        if anchor is None:
+        if node.tag == "part_of":
+            if not both_new or left.memory_type not in DEFAULT_MEMORY_TYPES or right.memory_type != "episode":
+                continue
+        if node.tag == "merged_into" and "episode" in (left.memory_type, right.memory_type):
             continue
-        anchor_embedding = _item_embedding(anchor)
-        if anchor_embedding is None:
+        if node.tag == "superseded_by" and left.memory_type == "episode":
             continue
+        if node.tag == "conflicts_with":
+            a, b = sorted((a, b))
+        pairs[frozenset((a, b))].add((a, node.tag, b))
 
-        candidates: list[tuple[float, str]] = []
-        candidate_ids = _prefilter_dedupe_candidate_ids(
-            anchor_id=new_item_id,
-            anchor=anchor,
-            active_pool=active_pool,
-            summary_tokens=summary_tokens,
-            token_index=token_index,
-            token_freq=token_freq,
+    if not readable:
+        raise ValueError("Unreadable Compare decisions")
+    # Contradictory directions or predicates invalidate this pair, not the reply.
+    return [next(iter(options)) for options in pairs.values() if len(options) == 1]
+
+
+async def _compare(
+    state: dict[str, Any], scope: dict[str, str], items: dict[str, MemoryItem], matches: dict[str, list[str]],
+    select_chat_client: Callable[..., Any], profile: str, input_budget: int | None,
+) -> list[_Connection]:
+    conversation = state["compare_conversation"]
+    if not conversation or not conversation.strip():
+        raise ValueError("Compare requires the saved conversation or caption")
+    system = compare_memories.SYSTEM_PROMPT.format(
+        soul_name=scope["soul_id"], user_name=state.get("user_name") or scope["user_id"],
+    )
+    prompt = compare_memories.USER_PROMPT.format(
+        narrative_self=state.get("soul_card") or "", conversation=conversation,
+        memories=_render_memories(items, matches),
+    )
+    limit = input_budget if input_budget is not None else 100_000
+    if estimate_prompt_tokens(system + "\n" + prompt) > limit:
+        raise ValueError(f"Compare prompt exceeds model input budget ({limit} tokens)")
+    client = select_chat_client(
+        {"operation": "memorize", "step_id": "compare_memories", "enforce_input_budget": input_budget is not None},
+        profile=profile,
+    )
+    raw = await client.chat(prompt, system_prompt=system)
+    return _parse_connections(str(raw or ""), items, matches)
+
+
+def _apply_connections(
+    store: Any, scope: dict[str, str], session: Any, items: dict[str, MemoryItem], pairs: list[_Connection],
+) -> set[str]:
+    fresh = store.memory_item_repo.list_items_by_ids(
+        {mid for a, _, b in pairs for mid in (a, b)}, where=scope, session=session,
+    )
+    unchanged = {mid for mid, item in fresh.items() if item.updated_at == items[mid].updated_at}
+    pairs = [(a, tag, b) for a, tag, b in pairs if a in unchanged and b in unchanged]
+    cited = _cited_memory_refs(store, scope, session=session) if any(
+        tag == "merged_into" for _, tag, _ in pairs
+    ) else set()
+    decisions = []
+    for a, tag, b in pairs:
+        if tag == "merged_into" and fresh[a].memory_ref in cited:
+            if fresh[b].memory_ref in cited:
+                continue
+            a, b = b, a
+        decisions.append((a, tag, b))
+
+    # One retirement per memory. A cycle would leave no surviving claim.
+    successors = defaultdict(set)
+    for a, tag, b in decisions:
+        if tag in ("merged_into", "superseded_by"):
+            successors[a].add(b)
+
+    retired = set()
+    merges = {}
+    order = TopologicalSorter()
+    for a, tag, b in decisions:
+        if tag in ("merged_into", "superseded_by"):
+            if len(successors[a]) != 1 or _reaches(successors, b, a):
+                continue
+        if tag == "merged_into":
+            # Apply A -> B before B -> C so transferred dossier evidence is rechecked.
+            merges[a] = b
+            order.add(b, a)
+            continue
+        store.triple_repo.add(
+            Triple(
+                subject_id=a, subject_kind="memory", predicate=tag, object_id=b, object_kind="memory",
+                source_memory_id=a if tag == "part_of" else b,
+                properties={"source": "compare"} if tag == "evolved_into" else {},
+            ),
+            user_data=scope, session=session,
         )
-        for candidate_id in candidate_ids:
-            candidate = active_pool.get(candidate_id)
-            if candidate is None:
-                continue
-            candidate_embedding = _item_embedding(candidate)
-            compare_anchor: list[float] | None = anchor_embedding
-            compare_candidate: list[float] | None = candidate_embedding
+        if tag == "superseded_by":
+            retired.add(a)
 
-            if candidate_embedding is None or len(anchor_embedding) != len(candidate_embedding):
-                if dedupe_embed_client is None:
-                    dedupe_embed_client = select_embedding_client(
-                        {"operation": "memorize", "step_id": "semantic_dedupe_reembed"}
-                    )
-                compare_anchor = await _dedupe_reembed_for_similarity(
-                    item=anchor,
-                    embed_client=dedupe_embed_client,
-                    cache=dedupe_embed_cache,
-                )
-                compare_candidate = await _dedupe_reembed_for_similarity(
-                    item=candidate,
-                    embed_client=dedupe_embed_client,
-                    cache=dedupe_embed_cache,
-                )
-            if compare_anchor is None or compare_candidate is None or len(compare_anchor) != len(compare_candidate):
+    if merges:
+        # Include changes proposed in this reply and changes whose endpoints moved.
+        progression = defaultdict(set)
+        for a, _, b in store.triple_repo.resolved_memory_edges(["evolved_into"], scope, session=session):
+            progression[a].add(b)
+        for redundant_id in order.static_order():
+            if redundant_id not in merges:
                 continue
-            similarity = cosine_similarity(compare_anchor, compare_candidate)
-            if similarity >= threshold:
-                candidates.append((similarity, candidate_id))
-        if not candidates:
-            continue
-
-        candidates.sort(key=lambda row: (-row[0], row[1]))
-        for _similarity, candidate_id in candidates:
-            current_anchor = active_pool.get(new_item_id)
-            candidate = active_pool.get(candidate_id)
-            if current_anchor is None or candidate is None:
+            survivor_id = merges[redundant_id]
+            if survivor_id in retired or _reaches(progression, redundant_id, survivor_id) or _reaches(
+                progression, survivor_id, redundant_id,
+            ):
                 continue
-
-            anchor_cited = current_anchor.memory_ref in cited_refs
-            candidate_cited = candidate.memory_ref in cited_refs
-            if anchor_cited and candidate_cited:
+            if store.memory_item_repo.merge_candidates_conflict(
+                redundant_id, survivor_id, where=scope, session=session,
+            ):
                 continue
-            if anchor_cited != candidate_cited:
-                survivor, redundant = (current_anchor, candidate) if anchor_cited else (candidate, current_anchor)
-            else:
-                survivor, redundant = _choose_survivor_and_redundant(current_anchor, candidate)
-            if survivor.id == redundant.id:
-                continue
+            store.memory_item_repo.update_item(item_id=redundant_id, merged_into=survivor_id, session=session)
+            retired.add(redundant_id)
+            progression[redundant_id].add(survivor_id)
+            progression[survivor_id].add(redundant_id)
+    return retired
 
-            pairs.append((redundant.id, survivor.id, redundant.updated_at, survivor.updated_at))
-            active_pool.pop(redundant.id, None)
-            if redundant.id == new_item_id:
-                break
 
-    return pairs
+def _reaches(edges: dict[str, set[str]], start: str, end: str) -> bool:
+    pending, seen = {start}, set()
+    while pending:
+        mid = pending.pop()
+        if mid == end:
+            return True
+        seen.add(mid)
+        pending.update(edges.get(mid, set()) - seen)
+    return False
 
 
 async def _memorize_dedupe_merge(
     state: dict[str, Any],
     step_context: Any,
     *,
-    semantic_dedupe_enabled: bool,
-    semantic_dedupe_similarity_threshold: float,
-    select_embedding_client: Callable[..., Any],
+    select_chat_client: Callable[..., Any],
+    profile: str,
+    input_budget: int | None,
 ) -> dict[str, Any]:
     from memu.app.memorize_persistence import _sqlite_write_session
 
-    pairs = await _prepare_dedupe_merges(
-        state, step_context,
-        semantic_dedupe_enabled=semantic_dedupe_enabled,
-        semantic_dedupe_similarity_threshold=semantic_dedupe_similarity_threshold,
-        select_embedding_client=select_embedding_client,
-    )
+    user = state.get("user") or {}
+    scope = {key: str(user.get(key) or "").strip() for key in ("user_id", "soul_id")}
+    pairs = []
+    if state.get("items") and all(scope.values()):
+        items, matches = _comparison_set(state, scope)
+        if len(items) >= 2:
+            pairs = await _compare(state, scope, items, matches, select_chat_client, profile, input_budget)
     on_complete = state.get("on_dedupe_complete")
     if not pairs and on_complete is None:
         return state
     store = state["store"]
     session_cm = _sqlite_write_session(store)
     if session_cm is None:
-        raise RuntimeError("Semantic dedupe requires SQLite")
-    merged_map: dict[str, str] = {}
+        raise RuntimeError("Compare requires SQLite")
     with session_cm as session:
         session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        fresh = store.memory_item_repo.list_items_by_ids(
-            {item_id for pair in pairs for item_id in pair[:2]},
-            where=state.get("user"), session=session,
-        )
-        cited_refs = _cited_memory_refs(store, state.get("user") or {}, session=session)
-        for redundant_id, survivor_id, redundant_version, survivor_version in pairs:
-            redundant, survivor = fresh.get(redundant_id), fresh.get(survivor_id)
-            if redundant is None or survivor is None:
-                continue
-            if redundant.memory_ref in cited_refs:
-                continue
-            if redundant.updated_at != redundant_version or survivor.updated_at != survivor_version:
-                continue
-            if store.memory_item_repo.merge_candidates_conflict(
-                redundant_id, survivor_id, where=state.get("user") or {}, session=session,
-            ):
-                continue
-            store.memory_item_repo.update_item(item_id=redundant_id, merged_into=survivor_id, session=session)
-            merged_map[redundant_id] = survivor_id
+        retired = _apply_connections(store, scope, session, items, pairs) if pairs else set()
         if on_complete is not None:
             on_complete(session)
         session.commit()
 
-    if not merged_map:
-        return state
-
-    merged_ids = set(merged_map.keys())
-    remaining_items: list[Any] = []
-    for item in state["items"]:
-        item_id = getattr(item, "id", None)
-        if item_id in merged_ids:
-            continue
-        remaining_items.append(item)
-    state["items"] = remaining_items
-    state["relations"] = [
-        rel for rel in (state.get("relations") or []) if getattr(rel, "item_id", None) not in merged_ids
-    ]
+    if retired:
+        state["items"] = [item for item in state["items"] if item.id not in retired]
+        state["relations"] = [rel for rel in state.get("relations") or [] if rel.item_id not in retired]
     return state
-
-
-def _supersede_similarity_threshold(raw_threshold: Any) -> float:
-    threshold = float(raw_threshold or 0.75)
-    return max(0.0, min(1.0, threshold))
-
-
-async def _find_supersede_targets(
-    *,
-    structured_entries: list[Any],
-    store: Any,
-    embed_client: Any,
-    user: Mapping[str, Any] | None = None,
-    threshold: float,
-) -> dict[int, str]:
-    replace_requests = [
-        (idx, entry)
-        for idx, entry in enumerate(structured_entries)
-        if isinstance(entry.replaces_previous_fact, str) and entry.replaces_previous_fact.strip()
-        and _dedupe_speaker_id(entry) is not None
-    ]
-    if not replace_requests:
-        return {}
-
-    replace_texts = [str(entry.replaces_previous_fact).strip() for _, entry in replace_requests]
-    replace_vectors = await embed_client.embed(replace_texts)
-    targets: dict[int, str] = {}
-
-    for (idx, entry), raw_vector in zip(replace_requests, replace_vectors, strict=True):
-        vector = _normalize_embedding_vector(raw_vector)
-        if vector is None or not any(vector):
-            raise ValueError("Invalid replacement text embedding")
-        where = dict(user or {})
-        where["memory_type"] = entry.memory_type
-        where["speaker_id"] = _dedupe_speaker_id(entry)
-        # Python None is ignored by repository filters; SQL NULL matches it explicitly.
-        where["source_role"] = _dedupe_source_role(entry) or null()
-        hits = store.memory_item_repo.vector_search_items(query_vec=vector, top_k=3, where=where)
-        for candidate_id, similarity in hits:
-            candidate = store.memory_item_repo.get_item(candidate_id)
-            if (
-                candidate is None
-                or _dedupe_source_role(candidate) != _dedupe_source_role(entry)
-                or _dedupe_speaker_id(candidate) != _dedupe_speaker_id(entry)
-            ):
-                continue
-            if similarity >= threshold:
-                targets[idx] = candidate_id
-                break
-
-    return targets

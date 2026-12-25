@@ -108,41 +108,140 @@ def _load_linked_items(
     return items, item_ids - active_ids
 
 
-def _selected_evidence_ids(
-    store: Database,
-    scope: Mapping[str, str],
-    segment_ids: Sequence[str],
-) -> set[str]:
-    selected = set(segment_ids)
-    if not selected:
-        return set()
-    items = store.memory_item_repo.list_items(
-        scope,
-        include_superseded=True,
-        include_merged=True,
-        include_embeddings=False,
-    )
-    evidence_ids = {item.id for item in items.values() if item.segment_id in selected}
-    for item_id in list(evidence_ids):
-        current = items[item_id]
+class _DossierLineage:
+    """Project current changes onto surviving endpoints without rewriting stored history."""
+
+    def __init__(
+        self, store: Database, scope: Mapping[str, str], items: Mapping[str, MemoryItem],
+        *, refs: set[int] | None = None, segments: Sequence[str] = (), session: Any | None = None,
+    ) -> None:
+        def load(**filters: Any) -> dict[str, MemoryItem]:
+            return store.memory_item_repo.list_items(
+                {**scope, **filters}, include_superseded=True, include_merged=True,
+                include_embeddings=False, session=session,
+            )
+
+        self.items = dict(items)
+        if refs:
+            self.items.update(load(memory_ref__in=refs))
+        if segments:
+            self.items.update(load(segment_id__in=segments))
+
+        # Include aliases on both ends: a progression can predate a merge or correction.
+        edges = {}
+        pending = set(self.items)
+        while pending:
+            related = {self.items[mid].merged_into for mid in pending if self.items[mid].merged_into}
+            for edge in store.triple_repo.list_edges_for_memories(
+                pending, ["superseded_by", "evolved_into"], scope, session=session,
+            ):
+                if edge.subject_kind != "memory" or edge.object_kind != "memory":
+                    continue
+                if edge.subject_id in pending or edge.predicate == "superseded_by":
+                    related.update((edge.subject_id, edge.object_id))
+                    edges[edge.id] = edge
+            batch = load(merged_into__in=pending)
+            if missing := related - self.items.keys():
+                batch.update(load(id__in=missing))
+            pending = batch.keys() - self.items.keys()
+            self.items.update(batch)
+
+        self.replacements = {
+            item.id: (item.merged_into, _timestamp(item.updated_at))
+            for item in self.items.values() if item.merged_into
+        }
+        scoped_edges = [
+            edge for edge in edges.values()
+            if edge.subject_id in self.items and edge.object_id in self.items
+        ]
+        for edge in scoped_edges:
+            if edge.predicate == "superseded_by":
+                self.replacements[edge.subject_id] = (edge.object_id, _timestamp(edge.created_at))
+
+        self.progressions: dict[str, dict[str, float]] = {}
+        for edge in scoped_edges:
+            if edge.predicate != "evolved_into":
+                continue
+            old, old_at = self.survivor(edge.subject_id)
+            new, new_at = self.survivor(edge.object_id)
+            if old == new or "narrative_self" in (self.items[old].memory_type, self.items[new].memory_type):
+                continue
+            targets = self.progressions.setdefault(old, {})
+            targets[new] = max(targets.get(new, 0), _timestamp(edge.created_at), old_at, new_at)
+
+    def survivor(self, item_id: str) -> tuple[str, float]:
         seen: set[str] = set()
-        while current.merged_into:
-            if current.id in seen or current.merged_into not in items:
-                raise ValueError(f"Invalid merged memory lineage at {current.id}")
-            seen.add(current.id)
-            current = items[current.merged_into]
-            evidence_ids.add(current.id)
-    # Keep predecessor links until their replacement's own evidence is reviewed.
-    lineage = set(evidence_ids)
-    while lineage:
-        predecessors = {
-            edge.subject_id for edge in store.triple_repo.list_edges_for_memories(lineage, ["evolved_into"], scope)
-            if edge.object_id in lineage and edge.subject_kind == edge.object_kind == "memory"
-            and edge.subject_id in items
-        } | {item.id for item in items.values() if item.merged_into in lineage}
-        lineage = predecessors - evidence_ids
-        evidence_ids.update(lineage)
-    return evidence_ids
+        changed_at = 0.0
+        while item_id in self.replacements:
+            if item_id in seen:
+                raise ValueError(f"Invalid replacement lineage at {item_id}")
+            seen.add(item_id)
+            item_id, replaced_at = self.replacements[item_id]
+            changed_at = max(changed_at, replaced_at)
+        return item_id, changed_at
+
+    def evidence_ids(self, segment_ids: Sequence[str]) -> set[str]:
+        selected = set(segment_ids)
+        if not selected:
+            return set()
+        ids = {item.id for item in self.items.values() if item.segment_id in selected}
+        for item_id in list(ids):
+            current = self.items[item_id]
+            seen: set[str] = set()
+            while current.merged_into:
+                if current.id in seen or current.merged_into not in self.items:
+                    raise ValueError(f"Invalid merged memory lineage at {current.id}")
+                seen.add(current.id)
+                current = self.items[current.merged_into]
+                ids.add(current.id)
+        # Only replacements defer cleanup of their predecessors, never life changes.
+        while predecessors := {old for old, (new, _) in self.replacements.items() if new in ids and old not in ids}:
+            ids.update(predecessors)
+        return ids
+
+    def changes(self, roots: set[str], excluded: set[str]) -> dict[tuple[str, str, str], float]:
+        changes: dict[tuple[str, str, str], float] = {}
+        pending = roots - excluded
+        seen: set[str] = set()
+        while pending:
+            old = pending.pop()
+            seen.add(old)
+            if old in self.replacements:
+                new, changed_at = self.survivor(old)
+                if new in excluded:
+                    continue
+                if not self.items[old].merged_into:
+                    changes[old, "superseded_by", new] = changed_at
+                if new not in seen:
+                    pending.add(new)
+                continue
+            for new, changed_at in self.progressions.get(old, {}).items():
+                if new not in excluded:
+                    changes[old, "evolved_into", new] = changed_at
+                    if new not in seen:
+                        pending.add(new)
+        return changes
+
+    def citation_review(
+        self, cited_ids: set[str], relations: Sequence[CategoryItem],
+        selected: set[str] | None, excluded: set[str],
+    ) -> tuple[dict[str, float], set[str]]:
+        # A different revision can finish while an import is pending. Track the
+        # citation's own review, not the last time the dossier as a whole ran.
+        reviewed = {row.item_id: _timestamp(row.reviewed_at) for row in relations if row.reviewed_at}
+        due: dict[str, float] = {}
+        deferred: set[str] = set()
+        for root in (cited_ids & self.progressions.keys()) - excluded:
+            changes = self.changes({root}, excluded)
+            for (old, _, new), at in changes.items():
+                if at > reviewed.get(root, 0) and (selected is None or old in selected or new in selected):
+                    due[root] = min(at, due.get(root, at))
+            if excluded and any(
+                at > reviewed.get(root, 0) and pair not in changes
+                for pair, at in self.changes({root}, set()).items()
+            ):
+                deferred.add(root)
+        return due, deferred
 
 
 def _content_text(category: MemoryCategory) -> str:
@@ -405,32 +504,20 @@ class DossierMixin:
         store = self._get_database()
         categories = store.memory_category_repo.list_categories(scope)
         relations = store.category_item_repo.list_relations(scope)
-        _linked_items, inactive_ids = _load_linked_items(store, relations, scope)
+        linked_items, inactive_ids = _load_linked_items(store, relations, scope)
         category_refs = {
             category.id: set(self.extract_memory_refs(category.summary or ""))
             for category in categories.values()
             if category.kind in DOSSIER_KINDS and category.anchor_role is None
         }
         refs = {ref for values in category_refs.values() for ref in values}
-        cited_items = store.memory_item_repo.list_items(
-            {**scope, "memory_ref__in": refs}, include_superseded=True,
-            include_merged=True, include_embeddings=False,
-        ) if refs else {}
+        lineage = _DossierLineage(
+            store, scope, linked_items, refs=refs, segments=[*(segment_ids or ()), *excluded_segment_ids],
+        )
+        cited_items = {item.id: item for item in lineage.items.values() if item.memory_ref in refs}
         inactive_ids |= cited_items.keys() - store.memory_item_repo.list_items_by_ids(set(cited_items), scope).keys()
-        evidence_ids = _selected_evidence_ids(store, scope, segment_ids) if segment_ids is not None else None
-        excluded_ids = _selected_evidence_ids(store, scope, excluded_segment_ids)
-        if segment_ids is not None:
-            relations = [
-                relation for relation in relations
-                if relation.item_id in evidence_ids or (
-                    include_reviewed_changes
-                    and (relation.item_id in inactive_ids or (
-                        relation.reviewed_at is not None and _membership_needs_review(relation)
-                    ))
-                )
-            ]
-        if excluded_segment_ids:
-            relations = [relation for relation in relations if relation.item_id not in excluded_ids]
+        evidence_ids = lineage.evidence_ids(segment_ids) if segment_ids is not None else None
+        excluded_ids = lineage.evidence_ids(excluded_segment_ids)
 
         actionable: list[tuple[float, MemoryCategory]] = []
         for category in categories.values():
@@ -439,20 +526,27 @@ class DossierMixin:
             category_relations = [
                 relation for relation in relations if relation.category_id == category.id
             ]
+            cited_ids = {item.id for item in cited_items.values() if item.memory_ref in category_refs[category.id]}
+            due_changes, deferred = lineage.citation_review(
+                cited_ids, category_relations, None if include_reviewed_changes else evidence_ids, excluded_ids,
+            )
             due_relations = [
                 relation for relation in category_relations
-                if _membership_needs_review(relation) or relation.item_id in inactive_ids
+                if relation.item_id not in excluded_ids and relation.item_id not in deferred
+                and (_membership_needs_review(relation) or relation.item_id in inactive_ids)
+                and (evidence_ids is None or relation.item_id in evidence_ids or (
+                    include_reviewed_changes and (relation.item_id in inactive_ids or relation.reviewed_at is not None)
+                ))
             ]
             due_citations = [
-                item for item in cited_items.values()
-                if item.memory_ref in category_refs[category.id]
-                and item.id in inactive_ids and item.id not in excluded_ids
-                and (evidence_ids is None or item.id in evidence_ids or include_reviewed_changes)
+                cited_items[item_id] for item_id in (cited_ids & inactive_ids) - excluded_ids
+                if evidence_ids is None or item_id in evidence_ids or include_reviewed_changes
             ]
-            if due_relations or due_citations:
+            if due_relations or due_citations or due_changes:
                 actionable.append(
                     (min([_timestamp(relation.updated_at) for relation in due_relations]
-                         + [_timestamp(item.updated_at) for item in due_citations]), category)
+                         + [_timestamp(item.updated_at) for item in due_citations]
+                         + list(due_changes.values())), category)
                 )
 
         actionable.sort(
@@ -490,16 +584,12 @@ class DossierMixin:
             if relation.category_id == category.id
         ]
         linked_items, linked_inactive_ids = _load_linked_items(store, relations, scope)
-        pending_relations = [
-            relation
-            for relation in relations
-            if _membership_needs_review(relation)
-        ]
-        pending_ids = {relation.item_id for relation in pending_relations}
-        if segment_ids is not None:
-            pending_ids &= _selected_evidence_ids(store, scope, segment_ids)
-        excluded_evidence = _selected_evidence_ids(store, scope, excluded_segment_ids)
-        pending_ids -= excluded_evidence
+        refs = set(self.extract_memory_refs(category.summary or ""))
+        lineage = _DossierLineage(
+            store, scope, linked_items, refs=refs, segments=[*(segment_ids or ()), *excluded_segment_ids],
+        )
+        evidence_ids = lineage.evidence_ids(segment_ids) if segment_ids is not None else None
+        excluded_evidence = lineage.evidence_ids(excluded_segment_ids)
         cleanup_inactive_ids = linked_inactive_ids - excluded_evidence
 
         anchors = store.memory_category_repo.list_anchor_categories(scope)
@@ -507,20 +597,33 @@ class DossierMixin:
         if set(anchors) != {"soul", "user"}:
             raise ValueError("Dossier revision requires seeded soul and user anchors")
 
+        by_ref = {item.memory_ref: item for item in lineage.items.values()}
         cited_items: dict[str, MemoryItem] = {}
-        for memory_ref in self.extract_memory_refs(category.summary or ""):
-            item = store.memory_item_repo.get_item_by_memory_ref(memory_ref, scope)
+        for memory_ref in refs:
+            item = by_ref.get(memory_ref)
             if item is None:
                 raise KeyError(f"Memory reference [M{memory_ref}] not found in scope")
             cited_items[item.id] = item
 
         cited_inactive_ids = cited_items.keys() - store.memory_item_repo.list_items_by_ids(set(cited_items), scope).keys()
         repair_inactive_ids = cleanup_inactive_ids | (cited_inactive_ids - excluded_evidence)
-        if not pending_ids and not repair_inactive_ids:
+        due_changes, deferred = lineage.citation_review(set(cited_items), relations, evidence_ids, excluded_evidence)
+        pending_ids = {
+            relation.item_id for relation in relations if _membership_needs_review(relation)
+            and (evidence_ids is None or relation.item_id in evidence_ids)
+        } - excluded_evidence - deferred
+        if not pending_ids and not repair_inactive_ids and not due_changes:
             raise ValueError(f"Dossier {category_id} is not due for revision")
 
+        # Mandatory evidence is independent of similarity, including when top_k is zero.
+        roots = set(cited_items) | pending_ids | repair_inactive_ids
+        changes = lineage.changes(roots, excluded_evidence)
+        candidate_ids = {lineage.survivor(item_id)[0] for item_id in repair_inactive_ids}
+        for old, _, new in changes:
+            candidate_ids.update((old, new))
+        candidate_ids -= excluded_evidence | roots
+
         top_k = max(0, int(self.retrieve_config.item.top_k))
-        candidate_items: dict[str, MemoryItem] = {}
         if top_k:
             query = _embedding_vector(category.embedding, label=f"dossier {category.id} identity")
             excluded_ids = set(linked_items) | set(cited_items) | excluded_evidence
@@ -529,43 +632,18 @@ class DossierMixin:
                 top_k + len(excluded_ids),
                 scope,
                 ranking="similarity",
+                exclude_prompt_only=True,
             )
-            candidate_ids = [item_id for item_id, _score in hits if item_id not in excluded_ids][
-                :top_k
-            ]
-            candidate_items = store.memory_item_repo.list_items_by_ids(set(candidate_ids), scope)
-            missing = set(candidate_ids) - candidate_items.keys()
-            if missing:
-                raise KeyError(f"Dossier candidate memories disappeared: {sorted(missing)}")
+            candidate_ids.update([item_id for item_id, _score in hits if item_id not in excluded_ids][:top_k])
+        candidate_items = store.memory_item_repo.list_items_by_ids(candidate_ids, scope)
+        missing = candidate_ids - candidate_items.keys()
+        if missing:
+            raise KeyError(f"Dossier candidate memories disappeared: {sorted(missing)}")
 
-        evolved_ids: set[str] = set()
-        lineage = set(repair_inactive_ids)
-        while lineage:
-            lineage_items = store.memory_item_repo.list_items_by_ids(
-                lineage, scope, include_superseded=True, include_merged=True,
-            )
-            successors = {
-                edge.object_id
-                for edge in store.triple_repo.list_edges_for_memories(lineage, ["evolved_into"], scope)
-                if edge.subject_id in lineage and edge.subject_kind == edge.object_kind == "memory"
-            } | {item.merged_into for item in lineage_items.values() if item.merged_into}
-            evolved_ids.update(lineage)
-            lineage = successors - evolved_ids
-        evolved_ids -= excluded_evidence
-        candidate_items.update(
-            store.memory_item_repo.list_items_by_ids(evolved_ids, scope)
-        )
-
-        prompt_items = {
-            item_id: item
-            for item_id, item in linked_items.items()
-            if item_id in pending_ids
-        }
-        prompt_items.update(cited_items)
-        prompt_items.update(candidate_items)
         all_shown_items = {
-            **prompt_items,
-            **{item_id: linked_items[item_id] for item_id in cleanup_inactive_ids},
+            **cited_items,
+            **candidate_items,
+            **{item_id: linked_items[item_id] for item_id in pending_ids | cleanup_inactive_ids},
         }
         missing_refs = sorted(
             item_id
@@ -579,6 +657,12 @@ class DossierMixin:
         shown_inactive_ids = set(all_shown_items) - active_shown_ids
         return {
             "dossier": category,
+            "memory_changes": sorted(
+                (all_shown_items[old].memory_ref, predicate, all_shown_items[new].memory_ref)
+                for old, predicate, new in changes
+            ),
+            "reviewed_change_item_ids": sorted(due_changes),
+            "change_tokens": sorted(lineage.changes(roots, set()).items()),
             "category_updated_at": category.updated_at,
             "relation_tokens": sorted(
                 (relation.id, relation.created_at, relation.updated_at, relation.reviewed_at) for relation in relations
@@ -605,7 +689,7 @@ class DossierMixin:
                 key=_item_sort_key,
             ),
             "candidate_items": sorted(candidate_items.values(), key=_item_sort_key),
-            "excluded_review_item_ids": sorted(excluded_evidence),
+            "excluded_review_item_ids": sorted(excluded_evidence | deferred),
             "target_words": (
                 500
                 if category.anchor_role is not None
@@ -852,6 +936,10 @@ class DossierMixin:
             or current_shown_tokens != shown_tokens
             or shown_ids - active_shown_ids != expected_inactive_ids
         )
+        if not stale and "change_tokens" in bundle:
+            roots = {item.id for key in ("cited_items", "pending_items", "cleanup_items") for item in bundle[key]}
+            lineage = _DossierLineage(store, scope, {mid: shown_items[mid] for mid in roots}, session=session)
+            stale = sorted(lineage.changes(roots, set()).items()) != bundle["change_tokens"]
         if stale:
             raise DossierRevisionStaleError("Dossier revision snapshot changed")
 
@@ -927,7 +1015,7 @@ class DossierMixin:
         completed_at = datetime.now(UTC)
         store.category_item_repo.mark_reviewed(
             current.id,
-            ({item.id for item in bundle["pending_items"]} | add_ids)
+            ({item.id for item in bundle["pending_items"]} | add_ids | set(bundle.get("reviewed_change_item_ids", ())))
             - set(bundle.get("excluded_review_item_ids", ())),
             scope,
             reviewed_at=completed_at,

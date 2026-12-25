@@ -24,13 +24,6 @@ def _normalize_reflection_salience(value: Any) -> float | None:
     return None
 
 
-def _normalize_replaces_previous_fact(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    text = re.sub(r"\s+", " ", value).strip()
-    return text or None
-
-
 def _dedupe_message_indices(values: Sequence[int | float | str]) -> list[int]:
     out: list[int] = []
     seen: set[int] = set()
@@ -156,12 +149,6 @@ def _parse_memory_element(memory_elem: Element) -> dict[str, Any] | None:
         if emotional_intensity is not None:
             memory_dict["emotional_intensity"] = emotional_intensity
 
-    replaces_previous_fact_elem = memory_elem.find("replaces_previous_fact")
-    if replaces_previous_fact_elem is not None:
-        replaces_previous_fact = _normalize_replaces_previous_fact(_xml_text(replaces_previous_fact_elem))
-        if replaces_previous_fact:
-            memory_dict["replaces_previous_fact"] = replaces_previous_fact
-
     entities_elem = memory_elem.find("entities")
     if entities_elem is not None:
         entities = []
@@ -193,7 +180,7 @@ def _parse_memory_type_response_xml(raw: str) -> list[dict[str, Any]]:
 
         start_idx, end_idx, end_tag = boundaries
         xml_content = raw[start_idx : end_idx + len(end_tag)]
-        prose_tags = {"content", "replaces_previous_fact", "name", "type", "category"}
+        prose_tags = {"content", "name", "type", "category"}
         prose_depth = 0
 
         def escape_text(match: re.Match[str]) -> str:

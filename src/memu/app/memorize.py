@@ -94,7 +94,7 @@ def _entity_type_suggestions(
 def render_memory_type_prompt(
     *, memorize_config: MemorizeConfig, memory_type: MemoryType, resource_text: str,
     categories_str: str, soul_context_str: str, speaker_roster: Sequence[SpeakerRosterEntry] | None = None,
-    target_items: str = "", user_id: str = "user", entity_types: Sequence[str] = (),
+    target_items: str = "", user_id: str = "user", soul_name: str = "soul", entity_types: Sequence[str] = (),
 ) -> str:
     configured_prompt = memorize_config.memory_type_prompts.get(memory_type)
     if configured_prompt is None:
@@ -116,7 +116,7 @@ def render_memory_type_prompt(
     rendered = template.format(
         resource=escape_prompt_value(resource_text), categories_str=escape_prompt_value(categories_str),
         soul_context=escape_prompt_value(soul_context_str), speaker_roster_block=speaker_roster_block,
-        target_items=target_items, user_id=escape_prompt_value(user_id),
+        target_items=target_items, user_id=escape_prompt_value(user_id), soul_name=escape_prompt_value(soul_name),
         entity_type_hint=entity_type_hint,
     )
     if not target_items:
@@ -172,7 +172,7 @@ def estimate_memorize_context_load(
         kwargs = dict(
             memorize_config=memorize_config, memory_type=cast(MemoryType, memory_type),
             categories_str=choices, soul_context_str=context,
-            target_items=memory_type_target_items(threshold), user_id=user_id,
+            target_items=memory_type_target_items(threshold), user_id=user_id, soul_name=soul_name or "soul",
         )
         prompt = render_memory_type_prompt(resource_text=resource, **kwargs)
         sampled_prompt = render_memory_type_prompt(resource_text=resource + sample, **kwargs)
@@ -200,7 +200,6 @@ class StructuredMemoryEntry(NamedTuple):
     source_message_ids: list[int]
     reflection_salience: float | None
     emotional_intensity: float | None = None
-    replaces_previous_fact: str | None = None
     entities: list[dict[str, str]] | None = None
     speaker_id: str | None = None
     speaker_label: str | None = None
@@ -242,10 +241,6 @@ class MemorizeMixin:
     @staticmethod
     def _normalize_reflection_salience(value: Any) -> float | None:
         return parsing._normalize_reflection_salience(value)
-
-    @staticmethod
-    def _normalize_replaces_previous_fact(value: Any) -> str | None:
-        return parsing._normalize_replaces_previous_fact(value)
 
     def _memorize_input_budget(self, enforce_input_budget: bool = False) -> int | None:
         if not (enforce_input_budget or self.memorize_config.enforce_input_budget):
@@ -299,6 +294,7 @@ class MemorizeMixin:
                     await self._resume_memorize_postprocessing(
                         where={**(user_scope or {}), "resource_id": existing.id},
                         user=user_scope or {}, phase="dedupe",
+                        resource=existing, soul_card=normalized_soul_card,
                     )
                     _, linked, _ = self._image_retry_state(
                         store, user_scope or {}, resource_url, supplied_caption,
@@ -561,16 +557,9 @@ class MemorizeMixin:
                 if msg.get("event_kind") != "image"
                 and not self._message_is_primary_for_memorize(msg)
             ]
-            speaker_map = self._build_speaker_map(
-                primary_messages or segment_messages_all,
-                speaker_scope,
-                entity_source_speaker_ids,
+            speaker_map, speaker_roster, display_map = self._segment_speakers(
+                primary_messages, segment_messages_all, speaker_scope, entity_source_speaker_ids, declared_entity_roster,
             )
-            speaker_roster = self._build_speaker_roster_for_segment(
-                speaker_map=speaker_map, declared_entities=declared_entity_roster,
-                segment_text="\n".join(str(message.get("content") or "") for message in primary_messages),
-            )
-            display_map = speaker_map if speaker_roster or any(not sid for sid, _ in speaker_map.values()) else None
             context_only = segment_payload.get("context_only") is True
             primary_indices = [
                 self._message_index_for_sort(msg)
@@ -737,6 +726,7 @@ class MemorizeMixin:
                     "target_items_by_type": {mtype: target_per_memory_type},
                     "input_budget": input_budget,
                     "user_id": str(speaker_scope.get("user_id") or "user"),
+                    "soul_name": soul_name or "soul",
                 }
                 if input_budget is not None:
                     kwargs["prepared_prompts"] = self._prepare_entry_prompts(**kwargs)
@@ -795,6 +785,9 @@ class MemorizeMixin:
                 "category_ids": list(ctx.category_ids),
                 "user": user_scope,
                 "segment_plans": [plan],
+                "compare_conversation": ep["text"],
+                "soul_card": soul_card,
+                "enforce_input_budget": enforce_input_budget,
                 "on_segment_saved": on_segment_saved,
                 "on_dedupe_complete": (
                     (lambda session, url=ep["resource_url"]: on_dedupe_complete(session, url))
@@ -1049,7 +1042,8 @@ class MemorizeMixin:
                 )
             ),
             llm_client=llm_client,
-            user_id=str((state.get("user") or {}).get("user_id") or "user"),
+            user_id=str(scope.get("user_id") or "user"),
+            soul_name=str(scope.get("soul_id") or "soul"),
             input_budget=input_budget,
         )
         structured_entries = self._decorate_entries_with_plan_context(
@@ -1093,44 +1087,36 @@ class MemorizeMixin:
         }
         segment_plans.append(plan)
 
+        state["compare_conversation"] = caption if state["modality"] == "image" else text
         state["segment_plans"] = segment_plans
         return state
 
+    def _segment_speakers(
+        self, primary: Sequence[Mapping[str, Any]], messages: Sequence[Mapping[str, Any]],
+        scope: Mapping[str, Any], source_ids: Mapping[str, str], declared: Sequence[SpeakerRosterEntry],
+    ) -> tuple[dict[int, tuple[str, str]], list[SpeakerRosterEntry] | None, dict[int, tuple[str, str]] | None]:
+        speaker_map = self._build_speaker_map(primary or messages, scope, source_ids)
+        roster = self._build_speaker_roster_for_segment(
+            speaker_map=speaker_map, declared_entities=declared,
+            segment_text="\n".join(str(message.get("content") or "") for message in primary),
+        )
+        display = speaker_map if roster or any(not sid for sid, _ in speaker_map.values()) else None
+        return speaker_map, roster, display
+
     async def _memorize_dedupe_merge(self, state: WorkflowState, step_context: Any) -> WorkflowState:
+        if not state.get("items") and not state.get("on_dedupe_complete"):
+            return state
+        state["user_name"] = self.user_config.user_name
         return cast(
             WorkflowState,
             await dedupe._memorize_dedupe_merge(
                 cast(dict[str, Any], state),
                 step_context,
-                semantic_dedupe_enabled=self.memorize_config.semantic_dedupe_enabled,
-                semantic_dedupe_similarity_threshold=self.memorize_config.semantic_dedupe_similarity_threshold,
-                select_embedding_client=self._select_embedding_client,
+                select_chat_client=self._select_chat_client,
+                profile=self.memorize_config.memory_extract_llm_profile,
+                input_budget=self._memorize_input_budget(state.get("enforce_input_budget", False)),
             ),
         )
-
-    @staticmethod
-    def _dedupe_summary_tokens(summary: Any) -> set[str]:
-        return dedupe._dedupe_summary_tokens(summary)
-
-    def _prefilter_dedupe_candidate_ids(
-        self,
-        *,
-        anchor_id: str,
-        anchor: MemoryItem,
-        active_pool: Mapping[str, MemoryItem],
-        summary_tokens: Mapping[str, set[str]],
-        token_index: Mapping[str, set[str]],
-        token_freq: Mapping[str, int],
-    ) -> list[str]:
-        return dedupe._prefilter_dedupe_candidate_ids(
-            anchor_id=anchor_id,
-            anchor=anchor,
-            active_pool=active_pool,
-            summary_tokens=summary_tokens,
-            token_index=token_index,
-            token_freq=token_freq,
-        )
-
 
     @staticmethod
     def _image_retry_state(
@@ -1220,15 +1206,11 @@ class MemorizeMixin:
         episode_texts = [f"{str(row['title']).strip()}: {str(row['item']).strip()}" for row in raw_episodes]
         prepared["episode_texts"] = episode_texts
         prepared["episode_embeddings"] = await embed_client.embed(episode_texts) if episode_texts else []
-        # Supersede lookup is the final await; the caller saves synchronously next.
         prepared["items"] = await persistence._prepare_memory_items(
             structured_entries=plan.get("entries") or [],
-            store=store,
             embed_client=embed_client,
-            user=user_scope,
             enable_confidence_normalization=self.memorize_config.enable_confidence_normalization,
             normalize_confidence=self._normalize_confidence,
-            find_supersede_targets=self._find_supersede_targets,
         )
         return prepared
 
@@ -1328,7 +1310,7 @@ class MemorizeMixin:
                 items.append(summary_item)
                 item_proposals.append((summary_item, episode_categories))
 
-        entries, item_embeddings, supersede_targets = prepared["items"]
+        entries, item_embeddings = prepared["items"]
         if segment_id:
             pending_segment_ids.append(segment_id)
         if not entries:
@@ -1348,7 +1330,6 @@ class MemorizeMixin:
             structured_entries=entries,
             store=store,
             item_embeddings=item_embeddings,
-            supersede_targets=supersede_targets,
             user=user_scope,
             conversation_id=conversation_id,
             segment_id=segment_id,
@@ -1487,6 +1468,7 @@ class MemorizeMixin:
     async def resume_memorize_segment(
         self, *, segment_id: str, phase: str, user: Mapping[str, Any],
         on_dedupe_complete: Callable[[Any], None], enforce_input_budget: bool = False,
+        soul_card: str | None = None,
     ) -> None:
         if phase not in {"dedupe", "review"}:
             raise ValueError(f"Unknown Memorize recovery phase: {phase}")
@@ -1494,24 +1476,43 @@ class MemorizeMixin:
         self._memorize_input_budget(enforce_input_budget)
         store = self._get_database()
         where = {**user, "segment_id": segment_id}
-        if len(store.resource_repo.list_resources(where)) != 1:
+        resources = store.resource_repo.list_resources(where)
+        if len(resources) != 1:
             raise RuntimeError(f"Memorize recovery requires exactly one scoped Resource for segment {segment_id}")
         await self._resume_memorize_postprocessing(
             where=where, user=user, phase=phase, on_dedupe_complete=on_dedupe_complete,
-            enforce_input_budget=enforce_input_budget,
+            enforce_input_budget=enforce_input_budget, resource=next(iter(resources.values())), soul_card=soul_card,
         )
 
     async def _resume_memorize_postprocessing(
         self, *, where: Mapping[str, Any], user: Mapping[str, Any], phase: str,
         on_dedupe_complete: Callable[[Any], None] | None = None,
+        resource: Resource, soul_card: str | None = None,
         enforce_input_budget: bool = False,
     ) -> None:
         store = self._get_database()
         items = store.memory_item_repo.list_items(
             where, include_merged=True, include_superseded=True,
         )
+        conversation = resource.caption
+        if phase == "dedupe" and items and resource.modality == "conversation":
+            saved = json.loads(pathlib.Path(resource.local_path).read_text(encoding="utf-8"))
+            messages = [dict(row, _message_index=i) for i, row in enumerate(saved["content"])]
+            primary = [row for row in messages if row.get("event_kind") != "image"
+                       and self._message_is_primary_for_memorize(row)]
+            entities = store.entity_repo.list_all(where=user)
+            _, _, display = self._segment_speakers(
+                primary, messages, user, speakers._build_entity_source_speaker_ids(entities),
+                self._list_declared_relationship_roster(entities=entities),
+            )
+            conversation = "\n\n".join(part for part in (
+                saved["segment_background_context"],
+                segment_helpers._render_grouped_chat_messages(primary, soul_name=user["soul_id"], speaker_map=display),
+            ) if part)
         state: WorkflowState = {
             "store": store, "user": dict(user),
+            "compare_conversation": conversation, "soul_card": soul_card,
+            "enforce_input_budget": enforce_input_budget,
             "items": sorted(items.values(), key=lambda item: item.memory_ref),
             "relations": [], "category_ids": [], "active_candidate_work_committed": True,
             "on_dedupe_complete": on_dedupe_complete,
@@ -1623,6 +1624,7 @@ class MemorizeMixin:
         source_days: Sequence[str] | None = None,
         llm_client: Any | None = None,
         user_id: str = "user",
+        soul_name: str = "soul",
         input_budget: int | None = None,
     ) -> list[StructuredMemoryEntry]:
         if not memory_types or not text:
@@ -1641,7 +1643,7 @@ class MemorizeMixin:
             if modality == "conversation"
             else None,
             llm_client=client,
-            user_id=user_id,
+            user_id=user_id, soul_name=soul_name,
             input_budget=input_budget,
         )
 
@@ -1762,6 +1764,7 @@ class MemorizeMixin:
         target_items_by_type: Mapping[str, str] | None = None,
         input_budget: int | None = None,
         user_id: str = "user",
+        soul_name: str = "soul",
     ) -> list[tuple[MemoryType, str]]:
         soul_context_str = self._format_soul_context_for_prompt(dossier_context)
         typed_prompts = [
@@ -1773,7 +1776,7 @@ class MemorizeMixin:
                 speaker_roster=speaker_roster,
                 entity_types=entity_types,
                 target_items=(target_items_by_type or {}).get(mtype, ""),
-                user_id=user_id,
+                user_id=user_id, soul_name=soul_name,
             ))
             for mtype in memory_types
         ]
@@ -1801,6 +1804,7 @@ class MemorizeMixin:
         input_budget: int | None = None,
         prepared_prompts: list[tuple[MemoryType, str]] | None = None,
         user_id: str = "user",
+        soul_name: str = "soul",
     ) -> list[StructuredMemoryEntry]:
         if not memory_types:
             return []
@@ -1808,7 +1812,7 @@ class MemorizeMixin:
             resource_text=resource_text, memory_types=memory_types, categories_prompt_str=categories_prompt_str,
             dossier_context=dossier_context, speaker_roster=speaker_roster, entity_types=entity_types,
             target_items_by_type=target_items_by_type, input_budget=input_budget,
-            user_id=user_id,
+            user_id=user_id, soul_name=soul_name,
         )
         client = llm_client or self._select_chat_client(None)
         tasks = [client.chat(prompt) for _, prompt in valid_pairs]
@@ -1878,7 +1882,6 @@ class MemorizeMixin:
 
                 reflection_salience = self._normalize_reflection_salience(entry.get("reflection_salience"))
                 emotional_intensity = self._normalize_reflection_salience(entry.get("emotional_intensity"))
-                replaces_previous_fact = self._normalize_replaces_previous_fact(entry.get("replaces_previous_fact"))
                 entities = entry.get("entities")
                 raw_cats = [c for c in (entry.get("categories", []) or []) if isinstance(c, str)]
                 cat_names = []
@@ -1898,7 +1901,6 @@ class MemorizeMixin:
                         source_message_ids,
                         reflection_salience,
                         emotional_intensity,
-                        replaces_previous_fact,
                         entities,
                         parsed_speaker_id,
                         parsed_speaker_label,
@@ -2008,30 +2010,6 @@ class MemorizeMixin:
             session=session,
             proposed_embedding=proposed_embedding,
             near_duplicate_threshold=near_duplicate_threshold,
-        )
-
-    def _supersede_similarity_threshold(self) -> float:
-        return dedupe._supersede_similarity_threshold(
-            getattr(self.memorize_config, "supersede_similarity_threshold", 0.75)
-        )
-
-    async def _find_supersede_targets(
-        self,
-        *,
-        structured_entries: list[StructuredMemoryEntry],
-        store: Database,
-        embed_client: Any,
-        user: Mapping[str, Any] | None = None,
-    ) -> dict[int, str]:
-        return cast(
-            dict[int, str],
-            await dedupe._find_supersede_targets(
-                structured_entries=cast(list[Any], structured_entries),
-                store=store,
-                embed_client=embed_client,
-                user=user,
-                threshold=self._supersede_similarity_threshold(),
-            ),
         )
 
     async def _split_into_episodes(
@@ -2274,12 +2252,14 @@ class MemorizeMixin:
         entity_types: Sequence[str] = (),
         target_items: str = "",
         user_id: str = "user",
+        soul_name: str = "soul",
     ) -> str:
         return render_memory_type_prompt(
             memorize_config=self.memorize_config, memory_type=memory_type, resource_text=resource_text,
             categories_str=categories_str, soul_context_str=soul_context_str, speaker_roster=speaker_roster,
             entity_types=entity_types,
-            target_items=target_items, user_id=user_id if self.user_config.user_name is None else self.user_config.user_name,
+            target_items=target_items, soul_name=soul_name,
+            user_id=user_id if self.user_config.user_name is None else self.user_config.user_name,
         )
     @staticmethod
     def _dedupe_message_indices(values: Sequence[int | float | str]) -> list[int]:

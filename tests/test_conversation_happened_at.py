@@ -89,7 +89,7 @@ def test_supersession_sqlite_timestamp_keeps_utc_in_local_labels(host_timezone) 
     now = datetime(2026, 10, 13, 18, tzinfo=UTC)
     try:
         service.database.triple_repo.add(Triple(
-            subject_id="fictional-old", subject_kind="memory", predicate="evolved_into",
+            subject_id="fictional-old", subject_kind="memory", predicate="superseded_by",
             object_id="fictional-new", object_kind="memory", valid_from=event,
         ))
         stored = service._find_superseded_at(service.database, "fictional-old")
@@ -150,7 +150,6 @@ def test_calendar_dates_and_source_day_are_not_shifted(host_timezone) -> None:
 def test_item_timestamps_roundtrip_and_sort_on_the_same_clock(host_timezone, monkeypatch, month) -> None:
     from memu.app.dossier import _item_sort_key
     from memu.app.graph import _utc
-    from memu.app.memorize_dedupe import _choose_survivor_and_redundant
 
     store = _service().database
     repo = store.memory_item_repo
@@ -174,7 +173,6 @@ def test_item_timestamps_roundtrip_and_sort_on_the_same_clock(host_timezone, mon
     assert list(repo.list_recent_items(scope, limit=3)) == [latest.id, dated.id, undated.id]
     assert _item_sort_key(dated)[0] > _item_sort_key(undated)[0]
     assert _utc(dated.happened_at) == instant
-    assert _choose_survivor_and_redundant(dated, undated)[0].id == dated.id
     with repo._sessions.session() as session:
         row = session.get(repo._memory_item_model, dated.id)
         assert row.happened_at == instant.astimezone().replace(tzinfo=None)

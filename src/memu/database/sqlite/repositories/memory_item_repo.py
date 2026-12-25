@@ -203,20 +203,20 @@ WHERE version = 1 AND model IN ({placeholders})
             active_conditions.append(or_(merged_into_col.is_(None), func.trim(merged_into_col) == ""))
         triple_model = getattr(self._sqla_models, "Triple", None)
         if triple_model is not None and not include_superseded:
-            evolved_filters: list[Any] = [
+            replacement_filters: list[Any] = [
                 triple_model.subject_id == model.id,
-                triple_model.predicate == "evolved_into",
+                triple_model.predicate == "superseded_by",
                 triple_model.valid_to.is_(None),
             ]
             triple_subject_kind = getattr(triple_model, "subject_kind", None)
             if triple_subject_kind is not None:
-                evolved_filters.append(triple_subject_kind == "memory")
+                replacement_filters.append(triple_subject_kind == "memory")
             for field in self._scope_fields:
                 triple_scope = getattr(triple_model, field, None)
                 item_scope = getattr(model, field, None)
                 if triple_scope is not None and item_scope is not None:
-                    evolved_filters.append(triple_scope == item_scope)
-            active_conditions.append(~select(1).where(*evolved_filters).exists())
+                    replacement_filters.append(triple_scope == item_scope)
+            active_conditions.append(~select(1).where(*replacement_filters).exists())
 
         if not active_conditions:
             return None
@@ -357,7 +357,7 @@ WHERE version = 1 AND model IN ({placeholders})
         Args:
             item_id: The item ID to look up.
             include_superseded: When True, return the item even if it has a live
-                outbound ``evolved_into`` edge (i.e. it's been replaced).
+                outbound ``superseded_by`` edge (i.e. it's been replaced).
 
         Returns:
             MemoryItem if found, None otherwise.
@@ -391,7 +391,7 @@ WHERE version = 1 AND model IN ({placeholders})
         Args:
             where: Optional filter conditions.
             include_superseded: When True, also include items that have a live
-                outbound ``evolved_into`` edge (older versions).
+                outbound ``superseded_by`` edge (older versions).
             include_embeddings: When False, omit embedding BLOBs from the query.
 
         Returns:
@@ -464,6 +464,7 @@ WHERE version = 1 AND model IN ({placeholders})
         when = func.coalesce(self._memory_item_model.happened_at, local_created)
         stmt = (
             select(self._memory_item_model)
+            .where(self._memory_item_model.memory_type != "narrative_self")
             .order_by(when.desc(), self._memory_item_model.id.desc())
             .limit(max(1, int(limit)))
         )
@@ -479,6 +480,7 @@ WHERE version = 1 AND model IN ({placeholders})
         active_filter = self._active_item_filter(self._memory_item_model, include_superseded=False)
         if active_filter is not None:
             filters.append(active_filter)
+        filters.append(self._memory_item_model.memory_type != "narrative_self")
         filters.append(self._memory_item_model.embedding.is_not(None))
         stmt = (
             select(self._memory_item_model)

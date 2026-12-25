@@ -13,8 +13,10 @@ import pytest
 from pydantic import BaseModel
 
 from memu.app.service import MemoryService
+from memu.app.dossier import DossierMixin
 from memu.app.retrieve import RetrieveMixin
-from memu.database.models import Triple
+from memu.app.settings import RetrieveConfig
+from memu.database.models import MemoryCategory, Triple
 
 
 class TripleDedupScope(BaseModel):
@@ -58,6 +60,30 @@ def test_connected_limit_counts_unique_nonseed_neighbors(store):
     store.triple_repo.add(_triple(seeds[0], "shaped_by", items[4].id), user_data=scope)
     edges = store.triple_repo.get_connected_memory_edges(seeds, max_per_source=3, where=scope)
     assert {neighbor for neighbor, _predicate, _seed in edges} == {item.id for item in items[4:]}
+
+
+def test_resolved_links_follow_both_endpoints_in_writer_session(store):
+    scope = {"user_id": "fictional-keeper", "soul_id": "TestSoul"}
+    repo = store.memory_item_repo
+    old, keeper, wrong, correction, final = [
+        repo.create_item(memory_type="profile", summary=place, embedding=[1., 0.], user_data=scope)
+        for place in ("Lake", "Lake Village", "Grove", "Bay", "Bay Town")
+    ]
+    repo.update_item(item_id=old.id, merged_into=keeper.id)
+    repo.update_item(item_id=correction.id, merged_into=final.id)
+    triples = store.triple_repo
+    triples.add(_triple(old.id, "evolved_into", wrong.id), user_data=scope)
+    triples.add(_triple(old.id, "evokes", wrong.id), user_data=scope)
+    triples.add(_triple(keeper.id, "evokes", final.id), user_data={**scope, "soul_id": "Elsewhere"})
+    with triples._sessions.session() as session:
+        triples.add(_triple(wrong.id, "superseded_by", correction.id), user_data=scope, session=session)
+        assert triples.resolved_memory_edges(["evolved_into"], scope, session=session) == [
+            (keeper.id, "evolved_into", final.id)
+        ]
+        session.commit()
+    assert triples.get_connected_memory_edges([final.id], ["evokes"], where=scope) == [
+        (keeper.id, "evokes", final.id)
+    ]
 
 
 @pytest.mark.asyncio
@@ -170,7 +196,7 @@ async def test_graph_limit_counts_only_visible_neighbors(store, kind, historical
             store.memory_item_repo.update_item(item_id=item.id, merged_into=visible.id)
     elif kind == "superseded":
         for item in hidden:
-            edge = _triple(item.id, "evolved_into", visible.id)
+            edge = _triple(item.id, "superseded_by", visible.id)
             edge.valid_from = datetime(2026, 1, 2, tzinfo=UTC)
             store.triple_repo.add(edge, user_data=scope)
 
@@ -178,7 +204,7 @@ async def test_graph_limit_counts_only_visible_neighbors(store, kind, historical
     mixin.retrieve_config = SimpleNamespace(
         item=SimpleNamespace(top_k=1, ranking="similarity", recency_decay_days=30,
                              fts_enabled=False, fts_top_k=20, rrf_k=60),
-        graph=SimpleNamespace(enabled=True, max_graph_results=1),
+        graph=SimpleNamespace(enabled=True, max_graph_results=1, min_entity_similarity=0.3),
     )
     mixin._find_entity_matches = lambda *_args: []
     mixin._model_dump_without_embeddings = lambda row: row.model_dump(exclude={"embedding"})
@@ -193,6 +219,112 @@ async def test_graph_limit_counts_only_visible_neighbors(store, kind, historical
     assert [item["id"] for item in response["items"]] == [seed.id, expected.id]
     assert response["items"][1]["score"] == 0
     assert response["items"][1]["shaped_by"]["id"] == seed.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["forward", "reverse", "both", "exact", "history"])
+async def test_change_recall_prioritizes_latest_without_retiring_earlier(store, mode):
+    scope = {"user_id": f"traveler-{mode}", "soul_id": "TestSoul"}
+    repo = store.memory_item_repo
+    old, wrong, middle, last, distraction = [
+        repo.create_item(memory_type="profile", summary=name, embedding=vec, user_data=scope,
+                         happened_at=datetime(2026, 1, day, tzinfo=UTC))
+        for day, (name, vec) in enumerate([
+            ("Orchard", [1., 0.]), ("Wrong city", [-1., 0.]), ("Bay", [0., -1.]),
+            ("Vale", [0., 1.]), ("Rain", [-1., 0.]),
+        ], 1)
+    ]
+    for source, predicate, target in [
+        (old, "evokes", distraction), (old, "evolved_into", wrong),
+        (wrong, "superseded_by", middle), (middle, "evolved_into", last),
+    ]:
+        edge = _triple(source.id, predicate, target.id)
+        edge.valid_from = datetime(2026, 1, 5, tzinfo=UTC)
+        store.triple_repo.add(edge, user_data=scope)
+    mixin = RetrieveMixin()
+    mixin.retrieve_config = RetrieveConfig(
+        item={"top_k": 2 if mode == "both" else 1, "ranking": "similarity", "fts_enabled": False},
+        graph={"max_graph_results": 1},
+    )
+    mixin._model_dump_without_embeddings = lambda row: row.model_dump(exclude={"embedding"})
+    state = await mixin._rag_recall_items({
+        "needs_retrieval": True, "proceed_to_items": mode not in {"exact", "history"},
+        "requested_memory_refs": [wrong.memory_ref] if mode in {"exact", "history"} else [],
+        "new_message": "Fictional trip", "active_query": "Fictional trip",
+        "query_vector": last.embedding if mode == "reverse" else [1., .2],
+        "store": store, "where": scope,
+        "as_of": datetime(2026, 1, 4, tzinfo=UTC) if mode == "history" else None,
+    }, None)
+    items = mixin._rag_build_context(state, None)["response"]["items"]
+    if mode == "history":
+        assert [it["id"] for it in items] == [wrong.id]
+        assert items[0]["superseded_at"] == datetime(2026, 1, 5, tzinfo=UTC)
+        return
+    earlier = middle if mode in {"reverse", "exact"} else old
+    by_id = {it["id"]: it for it in items}
+    assert {earlier.id, last.id} <= by_id.keys()
+    assert wrong.id not in by_id
+    assert not any("superseded_at" in it for it in items)
+    assert [it["id"] for it in by_id[earlier.id]["evolved_into"]] == [last.id]
+    assert len(items) <= (3 if mode == "both" else 2)
+
+
+@pytest.mark.asyncio
+async def test_cited_changes_reach_turn_even_when_dossier_seems_sufficient(store):
+    scope = {"user_id": "garden-visitor", "soul_id": "TestSoul"}
+    duplicate, wrong, old, new = [
+        store.memory_item_repo.create_item(memory_type="profile", summary=text, embedding=[1., 0.], user_data=scope)
+        for text in ("Castle", "Bought a castle", "Rented a cabin", "Moved to an island")
+    ]
+    store.memory_item_repo.update_item(item_id=duplicate.id, merged_into=wrong.id)
+    store.triple_repo.add(_triple(wrong.id, "superseded_by", old.id), user_data=scope)
+    store.triple_repo.add(_triple(old.id, "evolved_into", new.id), user_data=scope)
+    category = MemoryCategory(name="Places", description="Travel",
+                              summary=f"Bought a castle [M{duplicate.memory_ref}].\nRented a cabin [M{old.memory_ref}].")
+    mixin = RetrieveMixin()
+    mixin.retrieve_config = RetrieveConfig()
+    mixin.extract_memory_refs = DossierMixin.extract_memory_refs
+    mixin._select_chat_client = lambda _ctx: object()
+    mixin._model_dump_without_embeddings = lambda row: row.model_dump(exclude={"embedding"})
+
+    async def decide(*_args, **kwargs):
+        assert wrong.summary not in kwargs["retrieved_content"]
+        return False, "travel", "<decision>NO_RETRIEVE</decision>"
+
+    mixin._decide_if_retrieval_needed = decide
+    state = await mixin._rag_category_sufficiency({
+        "needs_retrieval": True, "new_message": "where?", "context_queries": [],
+        "category_pool": {category.id: category}, "category_hits": [(category.id, .9)],
+        "category_summary_lookup": {category.id: category.summary}, "store": store, "where": scope,
+    }, None)
+    assert set(state["requested_memory_refs"]) == {old.memory_ref, duplicate.memory_ref}
+    await mixin._rag_recall_items(state, None)
+    result = mixin._rag_build_context(state, None)["response"]
+    assert wrong.summary not in result["categories"][0]["summary"]
+    assert wrong.summary in category.summary
+    assert [it["id"] for it in result["items"]] == [old.id, new.id]
+
+
+@pytest.mark.asyncio
+async def test_relevant_earlier_self_supplements_ordinary_recall_once(store):
+    scope = {"user_id": "fictional-artist", "soul_id": "TestSoul"}
+    first, second, ordinary = [
+        store.memory_item_repo.create_item(memory_type=kind, summary=name, embedding=vec, user_data=scope)
+        for kind, name, vec in [("narrative_self", "I paint", [1., 0.]),
+                                ("narrative_self", "I sculpt", [.9, .1]),
+                                ("knowledge", "Canvas", [0., 1.])]
+    ]
+    store.triple_repo.add(_triple(first.id, "evolved_into", second.id), user_data=scope)
+    mixin = RetrieveMixin()
+    mixin.retrieve_config = RetrieveConfig(item={"top_k": 1, "ranking": "similarity", "fts_enabled": False})
+    mixin._model_dump_without_embeddings = lambda row: row.model_dump(exclude={"embedding"})
+    for query, expected in [([1., 0.], [ordinary.id, first.id]), ([0., 1.], [ordinary.id])]:
+        state = await mixin._rag_recall_items({
+            "needs_retrieval": True, "proceed_to_items": True, "query_vector": query,
+            "active_query": "Art", "new_message": "Art", "store": store, "where": scope,
+        }, None)
+        items = mixin._rag_build_context(state, None)["response"]["items"]
+        assert [item["id"] for item in items] == expected
 
 
 def test_identical_triple_inserted_twice_dedups_to_one_row(store) -> None:

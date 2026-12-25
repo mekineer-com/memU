@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
-from memu.app import category_summary_journal, memorize_dedupe
+from memu.app import category_summary_journal
 from memu.app.dossier import DossierRevisionStaleError
 from memu.app.graph import (
     DossierMembershipConflictError,
@@ -273,6 +273,31 @@ def test_graph_recent_uses_real_bounded_sqlite_reads():
 
     edge_ids = {edge["id"] for edge in graph["edges"]}
     assert f"semantic:{older.id}:caused_by:{newer.id}" in edge_ids
+
+
+def test_growth_keeps_earlier_memory_and_identity_snapshots_stay_out_of_atomic():
+    service = MemoryService(
+        database_config={"metadata_store": {"provider": "sqlite", "dsn": "sqlite:///:memory:"}},
+        user_config={"model": GraphScope},
+    )
+    store = service.database
+    scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
+    old, new, snapshot = [store.memory_item_repo.create_item(
+        memory_type=kind, summary=text, embedding=[1.0], user_data=scope,
+    ) for kind, text in [
+        ("profile", "I live inland"), ("profile", "I moved to the coast"),
+        ("narrative_self", "Earlier character card"),
+    ]]
+    store.triple_repo.add(Triple(
+        subject_id=old.id, subject_kind="memory", predicate="evolved_into",
+        object_id=new.id, object_kind="memory",
+    ), user_data=scope)
+    assert set(store.memory_item_repo.list_recent_items(scope, limit=2)) == {old.id, new.id}
+    assert store.memory_item_repo.list_canvas_items(scope, limit=2)[1] == 2
+    assert service.graph_memory(snapshot.id, where=scope) is None
+    assert len(service.graph_list_pending(where=scope)["items"]) == 2
+    service.graph_delete_memory(new.id, where=scope)
+    assert store.memory_item_repo.get_item(old.id) is not None
 
 
 def test_graph_atomic_atoms_pages_with_cursor():
@@ -772,7 +797,6 @@ def test_memorize_skips_ignored_or_ambiguous_mentions(ambiguous):
             return [[0.1] for _text in texts]
 
     service._llm_clients["embedding"] = _Embed()
-    entry.replaces_previous_fact = None
     state = asyncio.run(service._memorize_categorize_items({
         "segment_plans": [{"resource_url": "memory://ignored", "entries": [entry], "segment_id": "segment-1"}],
         "modality": "conversation", "local_path": None,
@@ -860,7 +884,7 @@ def test_entity_delete_cleans_hidden_links_atomically(monkeypatch, fail_delete):
             valid_to=datetime.now(UTC) if index == 0 else None,
         ), user_data=scope)
     store.triple_repo.add(Triple(
-        subject_id=items[1].id, subject_kind="memory", predicate="evolved_into",
+        subject_id=items[1].id, subject_kind="memory", predicate="superseded_by",
         object_id=items[3].id, object_kind="memory",
     ), user_data=scope)
     store.memory_item_repo.update_item(item_id=items[2].id, merged_into=items[3].id)
@@ -1100,7 +1124,7 @@ def test_canvas_item_read_applies_scope_active_filter_order_and_limit():
         Triple(
             subject_id=first.id,
             subject_kind="memory",
-            predicate="evolved_into",
+            predicate="superseded_by",
             object_id=second.id,
             object_kind="memory",
         ),
@@ -1516,7 +1540,7 @@ def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embeddin
         store.memory_item_repo.update_item(item_id=inactive.id, merged_into=successor.id)
     else:
         store.triple_repo.add(Triple(
-            subject_id=inactive.id, subject_kind="memory", predicate="evolved_into",
+            subject_id=inactive.id, subject_kind="memory", predicate="superseded_by",
             object_id=successor.id, object_kind="memory",
         ), user_data=scope)
     store.memory_item_repo.update_item(item_id=successor.id, merged_into=active.id)
@@ -1526,7 +1550,7 @@ def test_graph_search_exact_memory_reference_is_scoped_active_and_skips_embeddin
     )
     for target, valid_to in ((foreign, None), (active, datetime(2025, 1, 1, tzinfo=UTC))):
         store.triple_repo.add(Triple(
-            subject_id=inactive.id, subject_kind="memory", predicate="evolved_into",
+            subject_id=inactive.id, subject_kind="memory", predicate="superseded_by",
             object_id=target.id, object_kind="memory", valid_to=valid_to,
         ), user_data=scope)
 
@@ -2041,13 +2065,8 @@ def test_graph_create_memory_preserves_exact_text_and_sets_review_state(from_cha
         speaker_map = service._build_speaker_map(messages, scope)
         correction = StructuredMemoryEntry(
             item.memory_type, "A fictional correction.", [], role, None, [0], None,
-            replaces_previous_fact=exact_text,
         )
         correction = service._attribute_memory(correction, speaker_map)
-        targets = asyncio.run(memorize_dedupe._find_supersede_targets(
-            structured_entries=[correction], store=store, embed_client=_Embedder(), user=scope, threshold=0.8,
-        ))
-        assert targets == {0: item.id}
         expected_id = {"user": "user:manual_user", "soul": "soul:manual_soul"}[role]
         assert item.speaker_id == correction.speaker_id == expected_id
     else:
@@ -2491,7 +2510,7 @@ def test_graph_category_membership_is_atomic_idempotent_and_citation_guarded():
         Triple(
             subject_id=inactive.id,
             subject_kind="memory",
-            predicate="evolved_into",
+            predicate="superseded_by",
             object_id=successor.id,
             object_kind="memory",
         ),
@@ -2753,7 +2772,7 @@ def test_graph_pending_excludes_superseded_memories():
         Triple(
             subject_id=old.id,
             subject_kind="memory",
-            predicate="evolved_into",
+            predicate="superseded_by",
             object_id=new.id,
             object_kind="memory",
         ),
@@ -2765,7 +2784,7 @@ def test_graph_pending_excludes_superseded_memories():
     assert service.graph_approve_memory(old.id, where=scope) is None
     assert service.graph_delete_memory(old.id, where=scope) is None
     assert store.memory_item_repo.get_item(old.id, include_superseded=True) is not None
-    assert store.triple_repo.get_edges_from(old.id, predicate="evolved_into", where=scope)
+    assert store.triple_repo.get_edges_from(old.id, predicate="superseded_by", where=scope)
 
 
 def test_graph_pending_groups_near_duplicate_embeddings(monkeypatch):
@@ -2983,7 +3002,7 @@ def test_graph_delete_replacement_group_removes_hidden_versions_and_preserves_so
     store.memory_item_repo.update_item(item_id=versions[6].id, merged_into=versions[0].id)
     for before, after in ((0, 1), (1, 2), (0, 3), (5, 4)):
         store.triple_repo.add(Triple(
-            subject_id=versions[before].id, subject_kind="memory", predicate="evolved_into",
+            subject_id=versions[before].id, subject_kind="memory", predicate="superseded_by",
             object_id=versions[after].id, object_kind="memory",
         ), user_data=scope)
     store.memory_item_repo.update_item(item_id=versions[0].id, merged_into=versions[2].id)
@@ -3032,7 +3051,7 @@ def test_graph_delete_replacement_protects_cited_old_versions(anchor_role, merge
         store.memory_item_repo.update_item(item_id=old.id, merged_into=new.id)
     else:
         store.triple_repo.add(Triple(
-            subject_id=old.id, subject_kind="memory", predicate="evolved_into", object_id=new.id, object_kind="memory",
+            subject_id=old.id, subject_kind="memory", predicate="superseded_by", object_id=new.id, object_kind="memory",
         ), user_data=scope)
     category = store.memory_category_repo.get_or_create_category(
         name="TestSoul" if anchor_role else "Sketches", description="", embedding=[1.0],
@@ -3074,7 +3093,7 @@ def test_graph_delete_replacement_group_preflight_and_rollback(monkeypatch, fail
     ) for summary in ("Old fact", "New fact", "Duplicate")]
     store.memory_item_repo.update_item(item_id=duplicate.id, merged_into=old.id)
     store.triple_repo.add(Triple(
-        subject_id=old.id, subject_kind="memory", predicate="evolved_into", object_id=new.id, object_kind="memory",
+        subject_id=old.id, subject_kind="memory", predicate="superseded_by", object_id=new.id, object_kind="memory",
     ), user_data=scope)
     category = store.memory_category_repo.get_or_create_category(
         name="Sketches", description="", embedding=[1.0], user_data=scope,
@@ -3109,7 +3128,7 @@ def test_graph_delete_replacement_group_preflight_and_rollback(monkeypatch, fail
         )
     assert "recent_removals" not in service.graph_list_pending(where=scope)
     assert set(store.memory_item_repo.list_items(scope, include_superseded=True, include_merged=True)) == {old.id, new.id, duplicate.id}
-    assert store.triple_repo.get_edges_from(old.id, "evolved_into", where=scope)
+    assert store.triple_repo.get_edges_from(old.id, "superseded_by", where=scope)
     assert {relation.item_id for relation in store.category_item_repo.list_relations(scope)} == {old.id, new.id}
     with store._sessions.engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT item_id FROM memory_items_fts ORDER BY item_id").all() == before_fts

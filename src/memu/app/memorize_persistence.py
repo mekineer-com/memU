@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import mimetypes
 from pathlib import Path
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from memu.app.memorize_dedupe import _dedupe_source_role, _dedupe_speaker_id
 from memu.database.models import Triple, entity_is_ignored
 
 
@@ -87,25 +86,16 @@ def _sqlite_write_session(store: Any) -> Any | None:
 async def _prepare_memory_items(
     *,
     structured_entries: list[Any],
-    store: Any,
     embed_client: Any,
-    user: Mapping[str, Any] | None,
     enable_confidence_normalization: bool,
     normalize_confidence: Callable[[list[Any]], list[Any]],
-    find_supersede_targets: Callable[..., Awaitable[dict[int, str]]],
-) -> tuple[list[Any], list[list[float]], dict[int, str]]:
+) -> tuple[list[Any], list[list[float]]]:
     summary_payloads = [entry.content for entry in structured_entries]
     item_embeddings = await embed_client.embed(summary_payloads) if summary_payloads else []
 
     if enable_confidence_normalization:
         structured_entries = normalize_confidence(structured_entries)
-    supersede_targets = await find_supersede_targets(
-        structured_entries=structured_entries,
-        store=store,
-        embed_client=embed_client,
-        user=user,
-    )
-    return structured_entries, item_embeddings, supersede_targets
+    return structured_entries, item_embeddings
 
 
 def _persist_memory_items(
@@ -113,7 +103,6 @@ def _persist_memory_items(
     resource_id: str,
     structured_entries: list[Any],
     item_embeddings: list[list[float]],
-    supersede_targets: dict[int, str],
     store: Any,
     user: Mapping[str, Any] | None,
     conversation_id: str | None,
@@ -123,33 +112,9 @@ def _persist_memory_items(
     session: Any,
 ) -> tuple[list[Any], int]:
     items: list[Any] = []
-    superseded_targets: set[str] = set()
-    # Capture only existing copies before this batch creates any generalized items.
-    supersede_copies: dict[int, list[str]] = {}
-    for idx, target_item_id in supersede_targets.items():
-        entry = structured_entries[idx]
-        speaker_id = _dedupe_speaker_id(entry)
-        if speaker_id is None:
-            continue
-        role = _dedupe_source_role(entry)
-        where = {**dict(user or {}), "memory_type": entry.memory_type}
-        target = store.memory_item_repo.list_items_by_ids(
-            {target_item_id}, where, session=session,
-        ).get(target_item_id)
-        if target is None or _dedupe_speaker_id(target) != speaker_id or _dedupe_source_role(target) != role:
-            continue
-        copies = store.memory_item_repo.list_items(
-            {**where, "summary": target.summary,
-             "speaker_id": target.speaker_id, "source_role": target.source_role},
-            include_embeddings=False, session=session,
-        )
-        supersede_copies[idx] = [
-            copy.id for copy in copies.values()
-            if _dedupe_source_role(copy) == role
-        ]
     homeless_count = sum(1 for entry in structured_entries if not entry.categories)
     normalized_extract_model = str(extract_model or "").strip() or None
-    for idx, (entry, emb) in enumerate(zip(structured_entries, item_embeddings, strict=True)):
+    for entry, emb in zip(structured_entries, item_embeddings, strict=True):
         item_kwargs = {
             "resource_id": resource_id,
             "memory_type": entry.memory_type,
@@ -197,22 +162,6 @@ def _persist_memory_items(
                     user_data=dict(user or {}),
                     session=session,
                 )
-        for target_item_id in supersede_copies.get(idx, []):
-            if target_item_id in superseded_targets:
-                continue
-            superseded_targets.add(target_item_id)
-            store.triple_repo.add(
-                Triple(
-                    subject_id=target_item_id,
-                    subject_kind="memory",
-                    predicate="evolved_into",
-                    object_id=item.id,
-                    object_kind="memory",
-                    source_memory_id=item.id,
-                ),
-                user_data=dict(user or {}),
-                session=session,
-            )
     if normalized_extract_model is not None and items:
         store.memory_item_repo.refresh_model_score_calibration(model=normalized_extract_model, session=session)
 

@@ -30,6 +30,38 @@ def _canonical_endpoints(predicate: str, subject_id: str, object_id: str) -> tup
     return subject_id, object_id
 
 
+def memory_edge_key(subject: str, predicate: str, obj: str) -> tuple[str, str, str]:
+    left, right = _canonical_endpoints(predicate, subject, obj)
+    return left, predicate, right
+
+
+def resolve_memory_links(rows, targets, predicates, *, historical=False):
+    """Group original edges by their visible endpoints so Weekly can retire them."""
+    if not historical:
+        for source, predicate, target in rows:
+            if predicate == "superseded_by" and source in targets:
+                targets[source] = target
+
+    def survivor(mid: str) -> str | None:
+        seen: set[str] = set()
+        while target := targets.get(mid):
+            if mid in seen:
+                return None
+            seen.add(mid)
+            mid = target
+        return mid if mid in targets else None
+
+    originals = {}
+    for row in rows:
+        source, predicate, target = row
+        if predicates and predicate not in predicates:
+            continue
+        left, right = survivor(source), survivor(target)
+        if left and right and left != right:
+            originals.setdefault(memory_edge_key(left, predicate, right), []).append(row)
+    return originals
+
+
 class SQLiteTripleRepo(SQLiteRepoBase, TripleRepo):
     """SQLite implementation of triple repository."""
 
@@ -325,6 +357,41 @@ class SQLiteTripleRepo(SQLiteRepoBase, TripleRepo):
             *self._build_filters(self._triple_model, scope),
         ))
 
+    def resolved_memory_edges(
+        self,
+        predicates: Collection[str] | None,
+        where: Mapping[str, Any] | None,
+        *,
+        session: Any | None = None,
+        as_of: datetime | None = None,
+    ) -> list[tuple[str, str, str]]:
+        if session is None:
+            with self._sessions.session() as managed:
+                return self.resolved_memory_edges(predicates, where, session=managed, as_of=as_of)
+
+        edge = self._triple_model
+        stmt = select(edge.subject_id, edge.predicate, edge.object_id).where(
+            edge.subject_kind == "memory", edge.object_kind == "memory",
+            *self._build_filters(edge, where),
+        )
+        if as_of is None:
+            stmt = stmt.where(edge.valid_to.is_(None))
+        else:
+            stmt = stmt.where(edge.valid_from <= as_of, edge.valid_to.is_(None) | (edge.valid_to >= as_of))
+        if predicates:
+            stmt = stmt.where(edge.predicate.in_({*predicates, "superseded_by"}))
+        rows = session.exec(stmt).all()
+        if not rows:
+            return []
+
+        # Read only IDs. Both sides may have changed since the association was
+        # written. Explicit historical reads retain the original corrected rows.
+        item = self._sqla_models.MemoryItem
+        targets = dict(session.exec(select(item.id, item.merged_into).where(
+            *self._build_filters(item, where),
+        )).all())
+        return list(resolve_memory_links(rows, targets, predicates, historical=as_of is not None))
+
     def get_connected_memory_edges(
         self,
         memory_ids: list[str],
@@ -337,59 +404,24 @@ class SQLiteTripleRepo(SQLiteRepoBase, TripleRepo):
         if not memory_ids:
             return []
 
-        seen: set[str] = set()
-        result: list[tuple[str, str, str]] = []
+        outgoing: dict[str, list[tuple[str, str]]] = {}
+        incoming: dict[str, list[tuple[str, str]]] = {}
+        for source, predicate, target in self.resolved_memory_edges(predicates, where, as_of=as_of):
+            outgoing.setdefault(source, []).append((target, INVERSE_PREDICATES.get(predicate, predicate)))
+            incoming.setdefault(target, []).append((source, predicate))
 
-        with self._sessions.session() as session:
-            filters = self._build_filters(self._triple_model, where)
-            for mid in memory_ids:
-                # Outgoing edges from this memory
-                stmt_out = select(self._triple_model.object_id, self._triple_model.predicate).where(
-                    self._triple_model.subject_id == mid,
-                )
-                if as_of is not None:
-                    stmt_out = stmt_out.where(
-                        self._triple_model.valid_from <= as_of,
-                        (self._triple_model.valid_to.is_(None)) | (self._triple_model.valid_to >= as_of),
-                    )
-                else:
-                    stmt_out = stmt_out.where(self._triple_model.valid_to.is_(None))
-                if filters:
-                    stmt_out = stmt_out.where(*filters)
-                if predicates:
-                    stmt_out = stmt_out.where(self._triple_model.predicate.in_(predicates))
-                # Recall annotates the connected memory, pointing back to its seed.
-                out_edges = [(connected_id, INVERSE_PREDICATES.get(predicate, predicate))
-                             for connected_id, predicate in session.exec(stmt_out).all()]
-
-                # Incoming edges to this memory
-                stmt_in = select(self._triple_model.subject_id, self._triple_model.predicate).where(
-                    self._triple_model.object_id == mid,
-                )
-                if as_of is not None:
-                    stmt_in = stmt_in.where(
-                        self._triple_model.valid_from <= as_of,
-                        (self._triple_model.valid_to.is_(None)) | (self._triple_model.valid_to >= as_of),
-                    )
-                else:
-                    stmt_in = stmt_in.where(self._triple_model.valid_to.is_(None))
-                if filters:
-                    stmt_in = stmt_in.where(*filters)
-                if predicates:
-                    stmt_in = stmt_in.where(self._triple_model.predicate.in_(predicates))
-                in_edges = list(session.exec(stmt_in).all())
-
-                count = 0
-                for connected_id, predicate in out_edges + in_edges:
-                    if count >= max_per_source:
-                        break
-                    if eligible_ids is not None and connected_id not in eligible_ids:
-                        continue
-                    if connected_id not in seen and connected_id not in memory_ids:
-                        seen.add(connected_id)
-                        result.append((connected_id, predicate, mid))
-                        count += 1
-
+        seen = set(memory_ids)
+        result = []
+        for mid in memory_ids:
+            count = 0
+            for connected_id, predicate in outgoing.get(mid, []) + incoming.get(mid, []):
+                if count >= max_per_source:
+                    break
+                if connected_id in seen or eligible_ids is not None and connected_id not in eligible_ids:
+                    continue
+                seen.add(connected_id)
+                result.append((connected_id, predicate, mid))
+                count += 1
         return result
 
 

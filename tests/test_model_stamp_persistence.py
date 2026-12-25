@@ -106,23 +106,18 @@ async def test_persist_memory_items_stamps_extract_model_in_extra() -> None:
         categories=[],
         entities=[],
     )
-    async def _find_supersede_targets(**_kwargs: Any) -> dict[int, str]:
-        return {}
 
     raw_entries = [entry._replace(confidence=score) for score in [0.9] * 5 + [0.85]]
     embed_client = _StubEmbedClient()
-    entries, embeddings, targets = await persistence._prepare_memory_items(
-        structured_entries=raw_entries, store=store, embed_client=embed_client,
-        user={"user_id": "u1", "soul_id": "s1"},
+    entries, embeddings = await persistence._prepare_memory_items(
+        structured_entries=raw_entries, embed_client=embed_client,
         enable_confidence_normalization=True,
         normalize_confidence=MemorizeMixin._normalize_confidence,
-        find_supersede_targets=_find_supersede_targets,
     )
     items, homeless = persistence._persist_memory_items(
         resource_id="res-1",
         structured_entries=entries,
         item_embeddings=embeddings,
-        supersede_targets=targets,
         store=store,
         user={"user_id": "u1", "soul_id": "s1"},
         conversation_id="conv-1",
@@ -162,21 +157,16 @@ async def test_persist_memory_items_without_extract_model_does_not_set_extra() -
         categories=[],
         entities=[],
     )
-    async def _find_supersede_targets(**_kwargs: Any) -> dict[int, str]:
-        return {}
 
-    entries, embeddings, targets = await persistence._prepare_memory_items(
-        structured_entries=[entry], store=store, embed_client=_StubEmbedClient(),
-        user={"user_id": "u1", "soul_id": "s1"},
+    entries, embeddings = await persistence._prepare_memory_items(
+        structured_entries=[entry], embed_client=_StubEmbedClient(),
         enable_confidence_normalization=False,
         normalize_confidence=lambda entries: entries,
-        find_supersede_targets=_find_supersede_targets,
     )
     persistence._persist_memory_items(
         resource_id="res-1",
         structured_entries=entries,
         item_embeddings=embeddings,
-        supersede_targets=targets,
         store=store,
         user={"user_id": "u1", "soul_id": "s1"},
         conversation_id="conv-1",

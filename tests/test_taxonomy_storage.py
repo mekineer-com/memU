@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 
 from memu.app import memorize_categories
 from memu.app.service import MemoryService
+from memu.database.models import Triple
 from memu.database.sqlite.sqlite import SQLiteStore
 
 
@@ -533,6 +534,57 @@ async def test_dynamic_category_review_accumulates_all_candidates_and_obeys_thre
             search_dossiers=search,
         )
     ) == 1
+
+
+@pytest.mark.asyncio
+async def test_dynamic_review_counts_only_distinct_active_evidence_and_rechecks_at_apply(tmp_path):
+    store = _store(tmp_path)
+
+    def propose(index, memory_type="profile"):
+        item = store.memory_item_repo.create_item(
+            memory_type=memory_type, summary=f"Claim {index}", embedding=[1.0, 0.0],
+            user_data=SCOPE, segment_id=f"span-{index}",
+        )
+        store.dossier_candidate_repo.add_candidate(proposed_name=f"topic {index}", item_id=item.id, where=SCOPE)
+        return item
+
+    async def no_hits(*args, **kwargs):
+        return []
+
+    async def prepare():
+        return await memorize_categories.prepare_dynamic_category_review(
+            store=store, where=SCOPE, cluster_size=10, search_dossiers=no_hits,
+        )
+
+    survivors = [propose(index) for index in range(9)]
+    duplicate = propose(9, "behavior")
+    store.memory_item_repo.update_item(item_id=duplicate.id, merged_into=survivors[0].id)
+    assert await prepare() == []
+    wrong = propose(10)
+    store.triple_repo.add(Triple(
+        subject_id=wrong.id, subject_kind="memory", predicate="superseded_by",
+        object_id=survivors[1].id, object_kind="memory",
+    ), user_data=SCOPE)
+    propose(11, "narrative_self")
+    assert await prepare() == []
+    later = propose(12)
+    store.triple_repo.add(Triple(
+        subject_id=survivors[0].id, subject_kind="memory", predicate="evolved_into",
+        object_id=later.id, object_kind="memory",
+    ), user_data=SCOPE)
+    [bundle] = await prepare()
+    assert {entry["item"].id for entry in bundle["memories"]} == {item.id for item in [*survivors, later]}
+    assert bundle["memory_count"] == 10
+    store.triple_repo.add(Triple(
+        subject_id=survivors[2].id, subject_kind="memory", predicate="superseded_by",
+        object_id=later.id, object_kind="memory",
+    ), user_data=SCOPE)
+    with store._sessions.session() as session, pytest.raises(ValueError, match="context changed"):
+        memorize_categories.apply_dynamic_category_review(
+            store=store, where=SCOPE, bundle=bundle, session=session,
+            decision={"cluster_id": bundle["cluster_id"], "action": "defer",
+                      "accepted_candidate_ids": [], "rejected_candidate_ids": bundle["candidate_ids"]},
+        )
 
 
 @pytest.mark.asyncio

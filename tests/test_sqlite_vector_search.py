@@ -172,7 +172,7 @@ def test_superseded_salience_uses_actual_metadata(store: SQLiteStore, monkeypatc
         Triple(
             subject_id=old.id,
             subject_kind="memory",
-            predicate="evolved_into",
+            predicate="superseded_by",
             object_id=new.id,
             object_kind="memory",
         ),

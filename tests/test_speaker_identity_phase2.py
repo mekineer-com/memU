@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
 from types import SimpleNamespace
 
 import pytest
@@ -47,16 +46,6 @@ def _item(*, item_id: str, summary: str, source_role: str | None, speaker_id: st
         source_role=source_role,
         speaker_id=speaker_id,
     )
-
-
-def _build_token_index(summary_tokens: Mapping[str, set[str]]) -> tuple[dict[str, set[str]], dict[str, int]]:
-    token_index: dict[str, set[str]] = {}
-    token_freq: dict[str, int] = {}
-    for item_id, tokens in summary_tokens.items():
-        for token in tokens:
-            token_index.setdefault(token, set()).add(item_id)
-            token_freq[token] = token_freq.get(token, 0) + 1
-    return token_index, token_freq
 
 
 def test_build_speaker_map_keeps_names_as_labels_not_identity(service: MemoryService) -> None:
@@ -212,55 +201,6 @@ def test_attribute_memory_leaves_null_when_role_stays_ambiguous(service: MemoryS
     attributed = service._attribute_memory(_entry(source_role="entity", source_message_ids=[20, 21]), speaker_map)
     assert attributed.speaker_id is None
     assert attributed.speaker_label is None
-
-
-@pytest.mark.parametrize("tokens_overlap", [True, False])
-@pytest.mark.parametrize("identity", ["entity:guest-a", None, "", "   "])
-def test_prefilter_dedupe_candidates_respects_source_role_and_speaker_id(service: MemoryService, tokens_overlap, identity) -> None:
-    anchor = _item(
-        item_id="a",
-        summary="A guest pauses before replying to avoid confusion",
-        source_role="user",
-        speaker_id=identity,
-    )
-    same_speaker = _item(
-        item_id="b",
-        summary="A guest pauses before replying to avoid confusion",
-        source_role="user",
-        speaker_id=identity,
-    )
-    other_speaker = _item(
-        item_id="c",
-        summary="A guest pauses before replying to avoid confusion",
-        source_role="user",
-        speaker_id="entity:guest-b",
-    )
-
-    active_pool = {
-        "a": anchor,
-        "b": same_speaker,
-        "c": other_speaker,
-        "d": same_speaker.model_copy(update={"id": "d", "source_role": "peer"}),
-        "e": same_speaker.model_copy(update={"id": "e", "speaker_id": None}),
-        "f": same_speaker.model_copy(update={"id": "f", "speaker_id": "entity:guest-a"}),
-        "g": same_speaker.model_copy(update={"id": "g", "memory_type": "episode"}),
-    }
-    summary_tokens = {
-        item_id: service._dedupe_summary_tokens(item.summary) if tokens_overlap else set()
-        for item_id, item in active_pool.items()
-    }
-    token_index, token_freq = _build_token_index(summary_tokens)
-
-    candidates = service._prefilter_dedupe_candidate_ids(
-        anchor_id="a",
-        anchor=anchor,
-        active_pool=active_pool,
-        summary_tokens=summary_tokens,
-        token_index=token_index,
-        token_freq=token_freq,
-    )
-
-    assert set(candidates) == ({"b", "f"} if identity == "entity:guest-a" else set())
 
 
 def test_retrieve_materialized_item_includes_speaker_fields(service: MemoryService) -> None:

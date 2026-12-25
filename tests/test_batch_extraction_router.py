@@ -31,7 +31,7 @@ def test_extracted_summary_whitespace_does_not_depend_on_result_count(count, ide
         memory_type="knowledge", content="  A fictional\n\t garden   plan\u00a0works.  ",
         categories=["Fictional Garden"], source_role="peer", confidence=0.8,
         source_message_ids=[2, 5], reflection_salience=0.7, emotional_intensity=0.4,
-        replaces_previous_fact="Earlier fictional plan", entities=[{"name": "Fictional Garden", "type": "place"}],
+        entities=[{"name": "Fictional Garden", "type": "place"}],
         speaker_id="entity:fictional" if identity == "known" else None,
         speaker_label="Fictional Speaker", memory_date="2026-01-02", speaker_ref_invalid=identity == "invalid",
     )
@@ -718,22 +718,7 @@ async def test_categorize_prepares_without_write_lock_and_publishes_atomically(
         "memory_type": "knowledge", "summary": "Old garden plan", "embedding": [1.0, 0.0],
         "user_data": scope, "speaker_id": "entity:guest-a",
     }
-    copies = [store.memory_item_repo.create_item(**old_kwargs) for _ in range(5)]
-    old = copies[0]
-    preserved = [store.memory_item_repo.create_item(**{**old_kwargs, **changes}) for changes in [
-        {"summary": "Related garden plan", "embedding": [1.0, 0.1]},
-        {"memory_type": "profile"}, {"source_role": "user"},
-        {"speaker_id": "entity:guest-b"}, {"speaker_id": None}, {"speaker_id": ""},
-        {"user_data": {**scope, "user_id": "OtherTestOwner"}},
-        {"user_data": {**scope, "soul_id": "OtherTestSoul"}},
-    ]]
-    merged = store.memory_item_repo.create_item(**old_kwargs)
-    store.memory_item_repo.update_item(item_id=merged.id, merged_into=old.id)
-    superseded = store.memory_item_repo.create_item(**old_kwargs)
-    store.triple_repo.add(Triple(
-        subject_id=superseded.id, subject_kind="memory", predicate="evolved_into",
-        object_id=old.id, object_kind="memory", source_memory_id=old.id,
-    ), user_data=scope)
+    old = store.memory_item_repo.create_item(**old_kwargs)
     initial_rows = store.memory_item_repo.list_items(scope, include_superseded=True, include_merged=True)
     with store._sessions.session() as session:
         session.connection().exec_driver_sql("CREATE TABLE checkpoint (value INTEGER)")
@@ -741,11 +726,11 @@ async def test_categorize_prepares_without_write_lock_and_publishes_atomically(
     entries = [StructuredMemoryEntry(
         memory_type="knowledge", content=text, categories=[], source_role=None,
         confidence=0.8, source_message_ids=[0], reflection_salience=0.7,
-        replaces_previous_fact="Old garden plan", memory_date="2026-01-02",
+        memory_date="2026-01-02",
         entities=[{"name": "Fictional Garden", "type": "place"}],
         speaker_id="entity:guest-a",
     ) for text in ["New garden plan", "Another garden detail"]]
-    entries.insert(0, entries[0]._replace(content=old.summary, replaces_previous_fact=None))
+    entries.insert(0, entries[0]._replace(content=old.summary))
     payloads = []
 
     class Embed:
@@ -770,14 +755,6 @@ async def test_categorize_prepares_without_write_lock_and_publishes_atomically(
         if failure == "publication":
             raise RuntimeError("publication failed")
 
-    copy_reads = []
-    list_items = store.memory_item_repo.list_items
-    def bounded_copies(where=None, **kwargs):
-        assert where == {**scope, "memory_type": "knowledge", "summary": old.summary,
-                         "speaker_id": old.speaker_id, "source_role": old.source_role}
-        assert kwargs["session"] is not None and kwargs["include_embeddings"] is False
-        copy_reads.append(where)
-        return list_items(where, **kwargs)
 
     state = {
         "segment_plans": [{"resource_url": "memory://prepared", "text": "A fictional conversation",
@@ -789,14 +766,11 @@ async def test_categorize_prepares_without_write_lock_and_publishes_atomically(
         "modality": "conversation", "local_path": None, "store": store,
         "user": scope, "conversation_id": "chat", "on_segment_saved": saved,
     }
-    with monkeypatch.context() as reads:
-        reads.setattr(store.memory_item_repo, "list_items", bounded_copies)
-        if failure:
-            with pytest.raises(RuntimeError, match=f"{failure} failed"):
-                await service._memorize_categorize_items(state, {})
-        else:
+    if failure:
+        with pytest.raises(RuntimeError, match=f"{failure} failed"):
             await service._memorize_categorize_items(state, {})
-    assert bool(copy_reads) == (failure != "preparation")
+    else:
+        await service._memorize_categorize_items(state, {})
     rows = store.memory_item_repo.list_items(scope, include_superseded=True, include_merged=True)
     resources = store.resource_repo.list_resources(scope)
     with store._sessions.session() as session:
@@ -807,7 +781,7 @@ async def test_categorize_prepares_without_write_lock_and_publishes_atomically(
     assert len(rows) == len(initial_rows) + (0 if failure else 4)
     assert len({item.memory_ref for item in rows.values()}) == len(rows)
     assert payloads[:3] == [["Segment caption"], ["Garden: A garden plan"], [entry.content for entry in entries]]
-    assert len(payloads) == (3 if failure == "preparation" else 4)
+    assert len(payloads) == 3
     if failure == "preparation":
         assert not (tmp_path / "resources" / "prepared.txt").exists()
     active = store.memory_item_repo.list_items(scope)
@@ -816,21 +790,11 @@ async def test_categorize_prepares_without_write_lock_and_publishes_atomically(
         assert episode.memory_ref < restatement.memory_ref < first.memory_ref < second.memory_ref
         assert first.summary == "New garden plan"
         assert first.embedding == [1.0, 0.0] and first.extra["model"] == "fictional-model"
-        assert payloads[-1] == ["Old garden plan", "Old garden plan"]
         assert restatement.summary == old.summary
         assert {restatement.id, first.id, second.id} <= active.keys()
-        assert not store.triple_repo.get_edges_from(restatement.id, "evolved_into", where=scope)
+        assert not store.triple_repo.get_edges_from(restatement.id, "superseded_by", where=scope)
         assert store.triple_repo.get_edges_from(first.id, "mentions", where=scope)
-    for copy in copies:
-        edges = store.triple_repo.get_edges_from(copy.id, "evolved_into", where=scope)
-        assert [edge.object_id for edge in edges] == ([] if failure else [first.id])
-        assert (copy.id in active) == bool(failure)
-    for item in preserved:
-        assert store.memory_item_repo.get_item(item.id) is not None
-        assert not store.triple_repo.get_edges_from(item.id, "evolved_into")
-    assert rows[merged.id].merged_into == old.id
-    edges = store.triple_repo.get_edges_from(superseded.id, "evolved_into", where=scope)
-    assert [edge.object_id for edge in edges] == [old.id]
+    assert old.id in active
     store.close()
 
 
@@ -875,7 +839,7 @@ async def test_persist_index_processes_committed_candidate_work_without_new_item
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["dedupe", "review"])
-async def test_resume_segment_reads_original_rows_and_skips_completed_dedupe(monkeypatch, phase):
+async def test_resume_segment_reads_original_rows_and_skips_completed_dedupe(monkeypatch, tmp_path, phase):
     service = _service()
     service.llm_profiles.profiles["default"].context_window_tokens = 100_000
     store = service.database
@@ -886,8 +850,15 @@ async def test_resume_segment_reads_original_rows_and_skips_completed_dedupe(mon
         ("foreign", {**scope, "soul_id": "OtherTestSoul"}),
         ("foreign", {**scope, "user_id": "OtherTestOwner"}),
     ):
+        path = tmp_path / segment_id
+        if phase == "dedupe":
+            path.write_text(json.dumps({
+                "content": [{"role": "user", "content": "Original source"},
+                            {"role": "user", "content": "Background raw", "memorize_chat": False}],
+                "segment_background_context": "Saved background",
+            }))
         store.resource_repo.create_resource(
-            url=segment_id, modality="conversation", local_path=segment_id,
+            url=segment_id, modality="conversation", local_path=str(path),
             caption=None, embedding=None, user_data=resource_scope, segment_id=segment_id,
         )
     items = [store.memory_item_repo.create_item(
@@ -901,9 +872,13 @@ async def test_resume_segment_reads_original_rows_and_skips_completed_dedupe(mon
     store.memory_item_repo.update_item(item_id=items[0].id, merged_into=items[1].id)
     from memu.database.models import Triple
     store.triple_repo.add(Triple(subject_id=items[1].id, subject_kind="memory",
-        predicate="evolved_into", object_id=items[2].id, object_kind="memory"), user_data=scope)
+        predicate="superseded_by", object_id=items[2].id, object_kind="memory"), user_data=scope)
     dedupes, reviews = [], []
     async def dedupe(state, _context):
+        if state["items"]:
+            assert "Original source" in state["compare_conversation"]
+            assert state["compare_conversation"].startswith("Saved background")
+            assert "Background raw" not in state["compare_conversation"]
         dedupes.append([item.id for item in state["items"]])
         return state
     async def review(state, _context, *, enforce_input_budget):
@@ -1253,7 +1228,6 @@ def test_parse_memory_type_response_xml_preserves_child_text(roots) -> None:
         "<source_role><b>pe</b>er</source_role><speaker_ref>entity:<b>guest</b></speaker_ref>"
         "<confidence><b>0.</b>85</confidence><reflection_salience><b>0.</b>7</reflection_salience>"
         "<emotional_intensity><b>0.</b>6</emotional_intensity>"
-        "<replaces_previous_fact>I <b>liked</b> mushrooms.</replaces_previous_fact>"
         "<entities><entity><name><b>Fictional</b> Garden</name><type>pl<b>ac</b>e</type>"
         "</entity></entities></memory></item>"
     )
@@ -1261,7 +1235,6 @@ def test_parse_memory_type_response_xml_preserves_child_text(roots) -> None:
         "content": "I do not like mushrooms.", "day": "2026-10-10", "categories": ["Garden Plans"],
         "source_role": "peer", "speaker_ref": "entity:guest", "confidence": 0.85,
         "reflection_salience": 0.7, "emotional_intensity": 0.6,
-        "replaces_previous_fact": "I liked mushrooms.",
         "entities": [{"name": "Fictional Garden", "type": "place"}],
     }] * roots
 
@@ -1318,13 +1291,12 @@ def test_parse_memory_type_response_xml_preserves_literal_prose_fields(roots) ->
     comparison = "tea<coffee; Fictional A's and Fictional B's view -> settled. a<b!; x<y? ok; Guest<Other's car; a<b\"yes\""
     raw = (
         "<item><memory><content>New fact.</content>"
-        "<replaces_previous_fact>rent was <$900 &nbsp;</replaces_previous_fact>"
         f"<categories><category>{comparison}</category><category/></categories>"
         "<entities><entity><name>price <$900</name><type>size <3</type></entity>"
         "</entities></memory></item>"
     )
     assert parsing._parse_memory_type_response_xml(raw * roots) == [{
-        "content": "New fact.", "replaces_previous_fact": "rent was <$900 &nbsp;",
+        "content": "New fact.",
         "categories": [comparison], "entities": [{"name": "price <$900", "type": "size <3"}],
     }] * roots
 
@@ -1347,7 +1319,6 @@ def test_parse_memory_type_response_xml_preserves_literal_prose_fields(roots) ->
     "<item><memory><content>Broken <b'oops'>prose</content></memory></item>",
     "<item><memory><content>Valid.</content><name/><3</memory></item>",
     "<item><memory><content>Valid.</content><categories><category/><3</categories></memory></item>",
-    "<item><memory><content>Valid.</content><replaces_previous_fact/><3</memory></item>",
     "<item><memory><content>Valid.</content><entities><entity><name>Valid</name><type/><3</entity></entities></memory></item>",
 ])
 def test_parse_memory_type_response_xml_keeps_malformed_structure_failing(raw) -> None:
@@ -1392,7 +1363,6 @@ def test_parse_memory_type_response_xml_reports_unusable_memory(content, roots, 
 async def test_memorize_preserves_source_identity_without_name_binding(monkeypatch, path, case, copies):
     service = _service()
     service.memorize_config.memory_types = ["profile"]
-    service.memorize_config.semantic_dedupe_enabled = False
     scope = {"user_id": "TestOwner", "soul_id": "TestSoul"}
     repo = service.database.entity_repo
     known_ref = "whatsapp:known@lid"

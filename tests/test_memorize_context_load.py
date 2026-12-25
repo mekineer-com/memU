@@ -103,7 +103,8 @@ def test_projection_combines_stage_words_and_bytes_before_maximum(threshold, cus
     resource = f"\n\n{engine._EPISODE_REVIEW_EXTRACTION_GUIDANCE}\n\n---\n"
     router = engine.render_router_prompt("", settings.memory_types, guide, "", "Fictional narrative")
     kwargs = dict(memorize_config=settings, memory_type="knowledge", categories_str="",
-        soul_context_str=context, target_items=engine.memory_type_target_items(threshold), user_id="Test User")
+        soul_context_str=context, target_items=engine.memory_type_target_items(threshold),
+        user_id="Test User", soul_name="Fictional Soul")
     extraction = render_memory_type_prompt(resource_text=resource, **kwargs)
     expected = max(max(
         int(Fraction(len(prompt.split()) + math.ceil(len(stage.split()) * scale), 1) / Fraction(3, 4)),

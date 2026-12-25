@@ -889,11 +889,11 @@ async def test_ordinary_revision_leaves_import_pending_members_unreviewed(tmp_pa
                 user_data=SCOPE, segment_id="ordinary",
             )
             store.triple_repo.add(Triple(
-                subject_id=replacement.id, subject_kind="memory", predicate="evolved_into",
+                subject_id=replacement.id, subject_kind="memory", predicate="superseded_by",
                 object_id=candidate.id, object_kind="memory", source_memory_id=candidate.id,
             ), user_data=SCOPE)
         store.triple_repo.add(Triple(
-            subject_id=inactive.id, subject_kind="memory", predicate="evolved_into",
+            subject_id=inactive.id, subject_kind="memory", predicate="superseded_by",
             object_id=replacement.id, object_kind="memory", source_memory_id=replacement.id,
         ), user_data=SCOPE)
         if case in {"successor-merged", "successor-merge-predecessor"}:
@@ -1045,7 +1045,7 @@ def test_due_dossiers_include_linked_merge_and_supersession(tmp_path) -> None:
         Triple(
             subject_id=superseded_item.id,
             subject_kind="memory",
-            predicate="evolved_into",
+            predicate="superseded_by",
             object_id=survivor.id,
             object_kind="memory",
             source_memory_id=survivor.id,
@@ -1087,7 +1087,7 @@ async def test_deferred_citation_repair_includes_unsegmented_successors(tmp_path
         store.memory_item_repo.update_item(item_id=old.id, merged_into=new.id)
     else:
         store.triple_repo.add(Triple(
-            subject_id=old.id, subject_kind="memory", predicate="evolved_into",
+            subject_id=old.id, subject_kind="memory", predicate="superseded_by",
             object_id=target.id, object_kind="memory", source_memory_id=target.id,
         ), user_data=SCOPE)
     assert [row.id for row in service.list_due_dossiers(
@@ -1096,6 +1096,9 @@ async def test_deferred_citation_repair_includes_unsegmented_successors(tmp_path
     assert service.list_due_dossiers(SCOPE, segment_ids=["next-chat"]) == []
     bundle = service.prepare_dossier_revision(category.id, SCOPE)
     statuses = revision_status_items(bundle)
+    assert bundle["memory_changes"] == (
+        [] if lineage == "merge" else [(old.memory_ref, "superseded_by", new.memory_ref)]
+    )
     assert old.id in {item.id for item in statuses["purged"]}
     assert new.id in {item.id for item in statuses["search"] + statuses["pending"]}
     keep = (
@@ -1127,6 +1130,102 @@ async def test_deferred_citation_repair_includes_unsegmented_successors(tmp_path
     assert service.list_due_dossiers(SCOPE) == []
 
 
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("replacement", ["merge", "correction"])
+async def test_cited_change_survives_import_deferral_and_tracks_replacements(tmp_path, linked, replacement):
+    service = _service(tmp_path, retrieve_config={"item": {"top_k": 0}})
+    store = service.database
+    _seed_anchors(service)
+    old, later, other = [
+        store.memory_item_repo.create_item(
+            memory_type="profile", summary=text, embedding=[1.0, 0.0], user_data=SCOPE, segment_id=segment,
+        ) for text, segment in (("Lived inland", "past"), ("Moved to the coast", "import"), ("Sails", "chat"))
+    ]
+    category = _category(service, "Home", summary=f"## Home\nInland [M{old.memory_ref}].")
+    if linked:
+        relation = store.category_item_repo.link_item_category(old.id, category.id, SCOPE)
+        _mark_reviewed(store, category.id, [old.id], relation.updated_at)
+    store.triple_repo.add(Triple(
+        subject_id=old.id, subject_kind="memory", predicate="evolved_into",
+        object_id=later.id, object_kind="memory", source_memory_id=later.id,
+    ), user_data=SCOPE)
+    assert service.list_due_dossiers(SCOPE, excluded_segment_ids=["import"]) == []
+    assert service.list_due_dossiers(SCOPE, segment_ids=["unrelated"]) == []
+    store.category_item_repo.link_item_category(other.id, category.id, SCOPE)
+    ordinary = service.prepare_dossier_revision(category.id, SCOPE, excluded_segment_ids=["import"])
+    assert ordinary["memory_changes"] == []
+    assert later.id not in {row[0] for row in ordinary["shown_item_tokens"]}
+    keep = (
+        f'<dossier_revisions><dossier_revision dossier_id="{category.id}">'
+        f'<description>{category.description}</description><prose_action>keep</prose_action>'
+        '<decisions>{}</decisions></dossier_revision></dossier_revisions>'
+    )
+    [decision] = parse_dossier_revision_batch(
+        keep.format(f'<decision ref="[M{other.memory_ref}]" action="add"/>'), [ordinary],
+    )
+    await service.apply_dossier_revision(ordinary, decision, SCOPE)
+    assert service.list_due_dossiers(SCOPE, excluded_segment_ids=["import"]) == []
+    assert [c.id for c in service.list_due_dossiers(SCOPE, segment_ids=["import"])] == [category.id]
+    bundle = service.prepare_dossier_revision(category.id, SCOPE, segment_ids=["import"])
+    assert bundle["memory_changes"] == [(old.memory_ref, "evolved_into", later.memory_ref)]
+    statuses = revision_status_items(bundle)
+    assert [item.summary for item in statuses["cited"]] == [old.summary]
+    assert [item.summary for item in statuses["search"]] == [later.summary]
+    assert not statuses["purged"]
+    [decision] = parse_dossier_revision_batch(keep.format(""), [bundle])
+    await service.apply_dossier_revision(bundle, decision, SCOPE)
+    assert service.list_due_dossiers(SCOPE, segment_ids=["import"]) == []
+    assert service.list_due_dossiers(SCOPE) == []
+
+    final = store.memory_item_repo.create_item(
+        memory_type="profile", summary="Moved to a port town", embedding=[1.0, 0.0], user_data=SCOPE,
+    )
+    if replacement == "merge":
+        store.memory_item_repo.update_item(item_id=later.id, merged_into=final.id)
+    else:
+        store.triple_repo.add(Triple(
+            subject_id=later.id, subject_kind="memory", predicate="superseded_by",
+            object_id=final.id, object_kind="memory", source_memory_id=final.id,
+        ), user_data=SCOPE)
+    assert [c.id for c in service.list_due_dossiers(
+        SCOPE, segment_ids=["next"], include_reviewed_changes=True,
+    )] == [category.id]
+    bundle = service.prepare_dossier_revision(category.id, SCOPE)
+    assert bundle["memory_changes"] == [(old.memory_ref, "evolved_into", final.memory_ref)]
+    assert [item.summary for item in revision_status_items(bundle)["search"]] == [final.summary]
+
+
+def test_dossier_changes_follow_scoped_progressions_from_merged_source(tmp_path):
+    service = _service(tmp_path, retrieve_config={"item": {"top_k": 0}})
+    store = service.database
+    _seed_anchors(service)
+
+    def memory(text, scope=SCOPE, kind="profile"):
+        return store.memory_item_repo.create_item(
+            memory_type=kind, summary=text, embedding=[1.0, 0.0], user_data=scope, segment_id=text,
+        )
+
+    first, alias, middle, last = map(memory, ["Apprentice", "Trainee", "Pilot", "Instructor"])
+    category = _category(service, "Flying", summary=f"## Work\nApprentice [M{first.memory_ref}].")
+    for old, new in [
+        (alias, middle), (middle, last), (first, memory("Other", OTHER_SCOPE)),
+        (first, memory("Self portrait", kind="narrative_self")),
+    ]:
+        store.triple_repo.add(Triple(
+            subject_id=old.id, subject_kind="memory", predicate="evolved_into",
+            object_id=new.id, object_kind="memory",
+        ), user_data=SCOPE)
+    assert service.list_due_dossiers(SCOPE) == []
+    store.memory_item_repo.update_item(item_id=alias.id, merged_into=first.id)
+    assert [row.id for row in service.list_due_dossiers(SCOPE, segment_ids=["Instructor"])] == [category.id]
+    bundle = service.prepare_dossier_revision(category.id, SCOPE, segment_ids=["Instructor"])
+    assert bundle["memory_changes"] == [
+        (first.memory_ref, "evolved_into", middle.memory_ref),
+        (middle.memory_ref, "evolved_into", last.memory_ref),
+    ]
+    assert {row[0] for row in bundle["shown_item_tokens"]} == {first.id, middle.id, last.id}
+
+
 def test_prepare_dossier_revision_bounds_actionable_evidence(tmp_path, monkeypatch) -> None:
     service = _service(tmp_path, retrieve_config={"item": {"top_k": 1}})
     store = service.database
@@ -1147,8 +1246,14 @@ def test_prepare_dossier_revision_bounds_actionable_evidence(tmp_path, monkeypat
     pending = store.memory_item_repo.create_item(
         memory_type="knowledge", summary="pending", embedding=[0.0, 1.0], user_data=SCOPE
     )
+    store.memory_item_repo.create_item(
+        memory_type="narrative_self", summary="old identity", embedding=[1.0, 0.0], user_data=SCOPE
+    )
     candidate = store.memory_item_repo.create_item(
-        memory_type="knowledge", summary="candidate", embedding=[1.0, 0.0], user_data=SCOPE
+        memory_type="knowledge", summary="candidate", embedding=[0.0, 1.0], user_data=SCOPE
+    )
+    nearby = store.memory_item_repo.create_item(
+        memory_type="knowledge", summary="nearby", embedding=[0.9, 0.1], user_data=SCOPE
     )
     refs = store.memory_item_repo.backfill_memory_refs(SCOPE)
 
@@ -1171,7 +1276,7 @@ def test_prepare_dossier_revision_bounds_actionable_evidence(tmp_path, monkeypat
         Triple(
             subject_id=cleanup.id,
             subject_kind="memory",
-            predicate="evolved_into",
+            predicate="superseded_by",
             object_id=candidate.id,
             object_kind="memory",
             source_memory_id=candidate.id,
@@ -1191,7 +1296,7 @@ def test_prepare_dossier_revision_bounds_actionable_evidence(tmp_path, monkeypat
     assert bundle["cited_unlinked_item_ids"] == [cited_unlinked.id]
     assert [item.id for item in bundle["pending_items"]] == [pending.id]
     assert [item.id for item in bundle["cleanup_items"]] == [cleanup.id]
-    assert [item.id for item in bundle["candidate_items"]] == [candidate.id]
+    assert {item.id for item in bundle["candidate_items"]} == {candidate.id, nearby.id}
     assert untouched.id not in {token[0] for token in bundle["shown_item_tokens"]}
     assert bundle["target_words"] == 300
 
@@ -1721,7 +1826,7 @@ def test_batch_dossier_revision_repairs_cited_unlinked_and_purges_lineage(
         Triple(
             subject_id=purged.id,
             subject_kind="memory",
-            predicate="evolved_into",
+            predicate="superseded_by",
             object_id=survivor.id,
             object_kind="memory",
             source_memory_id=survivor.id,
@@ -1732,7 +1837,7 @@ def test_batch_dossier_revision_repairs_cited_unlinked_and_purges_lineage(
         Triple(
             subject_id=inactive_unlinked.id,
             subject_kind="memory",
-            predicate="evolved_into",
+            predicate="superseded_by",
             object_id=survivor.id,
             object_kind="memory",
             source_memory_id=survivor.id,
@@ -1839,7 +1944,7 @@ async def test_apply_dossier_revision_commits_one_reviewed_result(tmp_path, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("race", ["category", "relation", "shown_item", "lineage", "review_marker"])
+@pytest.mark.parametrize("race", ["category", "relation", "shown_item", "correction", "progression", "review_marker"])
 async def test_apply_dossier_revision_detects_snapshot_races(tmp_path, race) -> None:
     service, store, _anchors, category, pending, _candidate, refs, bundle = _revision_case(
         tmp_path,
@@ -1873,7 +1978,7 @@ async def test_apply_dossier_revision_detects_snapshot_races(tmp_path, race) -> 
             Triple(
                 subject_id=pending.id,
                 subject_kind="memory",
-                predicate="evolved_into",
+                predicate="evolved_into" if race == "progression" else "superseded_by",
                 object_id=replacement.id,
                 object_kind="memory",
                 source_memory_id=replacement.id,
@@ -2187,7 +2292,7 @@ async def test_anchor_revisions_validate_both_then_apply_memberships(tmp_path) -
         Triple(
             subject_id=purged.id,
             subject_kind="memory",
-            predicate="evolved_into",
+            predicate="superseded_by",
             object_id=successor.id,
             object_kind="memory",
             source_memory_id=successor.id,

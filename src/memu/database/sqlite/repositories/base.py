@@ -92,7 +92,9 @@ class SQLiteRepoBase:
             if column is None:
                 msg = f"Unknown filter field '{field}' for model '{model.__name__}'"
                 raise ValueError(msg)
-            if op == "in":
+            if op == "not_in":
+                filters.append(column.not_in(expected))
+            elif op == "in":
                 if isinstance(expected, str):
                     filters.append(column == expected)
                 else:

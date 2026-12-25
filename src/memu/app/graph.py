@@ -27,6 +27,10 @@ ChatMemoryType = Literal["profile", "behavior", "social", "knowledge", "episode"
 ChatMemorySourceRole = Literal["soul", "user", "peer", "entity", "environment"]
 
 
+def _visible_memories(where: Mapping[str, Any] | None) -> dict[str, Any]:
+    return {**(where or {}), "memory_type__not_in": ["narrative_self"]}
+
+
 def _scoped_speaker(role: str | None, scope: Mapping[str, Any]) -> tuple[str | None, str | None]:
     if role in {"user", "soul"}:
         name = str(scope.get(f"{role}_id") or "").strip()
@@ -409,7 +413,7 @@ class GraphMixin:
             item = store.memory_item_repo.list_items_by_ids(
                 {raw_id}, where, include_superseded=True, include_merged=True,
             ).get(raw_id)
-        if item is None:
+        if item is None or item.memory_type == "narrative_self":
             return None
 
         categories = store.memory_category_repo.list_categories(where)
@@ -447,7 +451,7 @@ class GraphMixin:
         if historical:
             successor_ids = {
                 edge.object_id
-                for edge in store.triple_repo.get_edges_from(item.id, "evolved_into", where=where)
+                for edge in store.triple_repo.get_edges_from(item.id, "superseded_by", where=where)
                 if edge.subject_kind == edge.object_kind == "memory"
             }
             if item.merged_into:
@@ -484,7 +488,7 @@ class GraphMixin:
             if rel.category_id in categories:
                 item_category_ids.setdefault(rel.item_id, []).append(rel.category_id)
 
-        items = list(store.memory_item_repo.list_items(where, include_embeddings=False).values())
+        items = list(store.memory_item_repo.list_items(_visible_memories(where), include_embeddings=False).values())
         citation_items = store.memory_item_repo.list_items(
             where,
             include_superseded=True,
@@ -1102,7 +1106,7 @@ class GraphMixin:
 
         atoms: list[dict[str, Any]] = []
         if requested_memory_ids is not None:
-            items = store.memory_item_repo.list_items_by_ids(requested_memory_ids, where, include_embeddings=True)
+            items = store.memory_item_repo.list_items_by_ids(requested_memory_ids, _visible_memories(where), include_embeddings=True)
             total_memory_count = len(items)
         else:
             items, total_memory_count = store.memory_item_repo.list_canvas_items(where, limit=limit)
@@ -1225,7 +1229,7 @@ class GraphMixin:
         depth = max(0, int(depth or 1))
         similarity_limit = max(1, min(int(similarity_limit or 5), 20))
         center_id = raw_id
-        items = store.memory_item_repo.list_items(where)
+        items = store.memory_item_repo.list_items(_visible_memories(where))
         center_item = items.get(center_id)
         if center_item is None:
             return None
@@ -1323,7 +1327,7 @@ class GraphMixin:
             return []
 
         limit = max(1, min(int(limit or 5), 20))
-        items = store.memory_item_repo.list_items(where)
+        items = store.memory_item_repo.list_items(_visible_memories(where))
         center_item = items.get(raw_id)
         if center_item is None:
             return None
@@ -1592,7 +1596,7 @@ class GraphMixin:
 
     def graph_list_pending(self, *, where: Mapping[str, Any] | None = None) -> dict[str, Any]:
         store = self._get_database()
-        items = store.memory_item_repo.list_items(where, include_embeddings=False)
+        items = store.memory_item_repo.list_items(_visible_memories(where), include_embeddings=False)
         categories = store.memory_category_repo.list_categories(where)
         active_category_ids = self._graph_active_category_ids(where) if categories else set()
         relations = store.category_item_repo.list_relations(where)
@@ -1761,7 +1765,7 @@ class GraphMixin:
                 predecessors = {
                     edge.subject_id
                     for edge in store.triple_repo.list_edges_for_memories(
-                        frontier, ["evolved_into"], scope, session=session,
+                        frontier, ["superseded_by"], scope, session=session,
                     )
                     if edge.subject_kind == edge.object_kind == "memory"
                     and edge.object_id in frontier and edge.subject_id in all_items
@@ -1880,7 +1884,7 @@ class GraphMixin:
             node["score"] = 1.0
             return {"nodes": [node], "limit": limit, "count": 1}
 
-        pool = store.memory_item_repo.list_items(scope, include_embeddings=mode in {"semantic", "hybrid"})
+        pool = store.memory_item_repo.list_items(_visible_memories(scope), include_embeddings=mode in {"semantic", "hybrid"})
         categories = store.memory_category_repo.list_categories(scope)
         relations = store.category_item_repo.list_relations(scope)
         excluded_ids: set[str] = set()
@@ -2013,7 +2017,7 @@ class GraphMixin:
                     if count >= per_memory:
                         break
 
-        all_items = recent_items | store.memory_item_repo.list_items_by_ids(selected_ids - set(recent_items), scope)
+        all_items = recent_items | store.memory_item_repo.list_items_by_ids(selected_ids - set(recent_items), _visible_memories(scope))
         selected_ids = set(all_items)
         edges = {
             edge_id: edge

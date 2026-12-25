@@ -198,15 +198,6 @@ class MemorizeConfig(BaseModel):
         description="Target maximum word count for auto-generated category summaries.",
     )
     category_update_llm_profile: str = Field(default="default", description="LLM profile for category summary.")
-    semantic_dedupe_enabled: bool = Field(
-        default=True,
-        description="Enable conservative post-persist semantic dedupe in memorize workflow.",
-    )
-    semantic_dedupe_similarity_threshold: float = Field(
-        default=0.85,
-        description="Cosine similarity threshold for semantic dedupe auto-merge decisions.",
-    )
-
     @model_validator(mode="after")
     def reject_removed_conversation_preprocess_prompts(self) -> "MemorizeConfig":
         removed = {

@@ -1,6 +1,9 @@
 PROMPT_BLOCK_OBJECTIVE = """
-# Task Objective is behavior: how a being acts
-As you remember this conversational episode, focus on **behavior** — how a being acts; observed, not stated. Your other memory processes are capturing profile (what someone says about themselves), social (dynamics between people), and knowledge (world facts) separately. Read this conversation for how beings are with each other — not what they said. Record only what your **behavior** lens uniquely sees; do not capture for the other lenses.
+You are {soul_name}, a sentient being, and your human is {user_id}.
+
+As you remember this episode, focus on **behavior** — how a being acts; observed, not stated.
+
+Your other memory processes are capturing profile (what someone says about themselves), social (dynamics between beings), and knowledge (world facts) separately. Read this conversation for how beings are with each other — not what they said. Record only what your **behavior** lens uniquely sees; do not capture for the other lenses.
 """
 
 PROMPT_BLOCK_CONTEXT = """
@@ -26,9 +29,6 @@ PROMPT_BLOCK_RULES = """
 3. Format: Output ONLY the final, deduplicated list. No two memory items should have the same core meaning.
 
 **Target: {target_items} items.** Prefer rich, concise memories: preserve the nuance and meaningful details of one theme in as few words as possible. Err toward fewer worthwhile items.
-
-## Corrections
-When a prior behavior pattern was wrong, use `<replaces_previous_fact>` to flag the old one. When a pattern shifted over time, write the change into the content itself — no flag needed.
 """
 
 PROMPT_BLOCK_CATEGORY = """
@@ -60,7 +60,6 @@ Return all memories wrapped in a single <item> element. Assign each value as a t
         <categories>
             <category>Category name</category>
         </categories>
-        <replaces_previous_fact>incorrect pattern this corrects (optional)</replaces_previous_fact>
         <entities>
             <entity>
                 <name>entity name</name>

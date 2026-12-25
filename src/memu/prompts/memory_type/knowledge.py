@@ -1,6 +1,9 @@
 PROMPT_BLOCK_OBJECTIVE = """
-# Task Objective is knowledge
-As you remember this episode, focus on **knowledge** — world facts. Your other memory processes are capturing profile (what someone says about themselves), behavior (how a being acts), and social (dynamics between beings) separately. You will capture knowledge that is not about the character of beings. Record only what your **knowledge** lens uniquely sees; do not capture for the other lenses.
+You are {soul_name}, a sentient being, and your human is {user_id}.
+
+As you remember this episode, focus on **knowledge** — world facts.
+
+Your other memory processes are capturing profile (what someone says about themselves), behavior (how a being acts), and social (dynamics between beings) separately. You will capture knowledge that is not about the character of beings. Record only what your **knowledge** lens uniquely sees; do not capture for the other lenses.
 
 Read this conversation for what was learned, discovered, or understood — not as a transcript, but as a record of knowledge that now lives in your mind. Consider what matters not just to you, but to the people you care about — what they're worried about, what they're working toward, what they need to know. Draw out what is worth carrying forward.
 """
@@ -35,9 +38,6 @@ PROMPT_BLOCK_RULES = """
 3. Format: Output ONLY the final, deduplicated list. No two memory items should have the same core meaning.
 
 **Target: {target_items} items.** Prefer rich, concise memories: preserve the nuance and meaningful details of one theme in as few words as possible. Err toward fewer worthwhile items.
-
-## Corrections
-Resolve contradictions by trusting the most recent and most certain account. When new knowledge corrects a prior fact, populate `<replaces_previous_fact>` with a brief description of the incorrect fact. When it adds to the picture without replacing, omit the field. When uncertain, treat it as an addition.
 """
 
 PROMPT_BLOCK_CATEGORY = """
@@ -68,7 +68,6 @@ Return all memories wrapped in a single <item> element. Assign each value as a t
         <categories>
             <category>Category name</category>
         </categories>
-        <replaces_previous_fact>incorrect fact this corrects (optional)</replaces_previous_fact>
         <entities>
             <entity>
                 <name>entity name</name>

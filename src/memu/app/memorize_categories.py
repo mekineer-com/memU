@@ -112,7 +112,7 @@ def _load_candidate_lineage(
     scope: Mapping[str, str],
     *,
     session: Any | None = None,
-) -> tuple[dict[str, MemoryItem], dict[str, MemoryItem]]:
+) -> dict[str, MemoryItem]:
     loaded: dict[str, MemoryItem] = {}
     pending = set(item_ids)
     while pending:
@@ -121,7 +121,7 @@ def _load_candidate_lineage(
             scope,
             include_superseded=True,
             include_merged=True,
-            include_embeddings=True,
+            include_embeddings=False,
             session=session,
         )
         missing = pending - batch.keys()
@@ -134,13 +134,11 @@ def _load_candidate_lineage(
             if item.merged_into and item.merged_into.strip() not in loaded
         }
 
-    vectors = {
-        item.id: embedding_vector(item.embedding, label=f"memory {item.id}")
-        for item in loaded.values()
-    }
-    if len({len(vector) for vector in vectors.values()}) > 1:
-        raise ValueError("Candidate memory embedding dimensions do not match")
-
+    # Only merges transfer proposals. A correction does not inherit a wrong claim's evidence.
+    survivors = store.memory_item_repo.list_items_by_ids(
+        {item.id for item in loaded.values() if not item.merged_into and item.memory_type != "narrative_self"},
+        scope, include_embeddings=True, session=session,
+    )
     canonical: dict[str, MemoryItem] = {}
     for item_id in item_ids:
         current = loaded[item_id]
@@ -155,8 +153,9 @@ def _load_candidate_lineage(
             current = loaded[target_id]
         if current.id in seen:
             raise ValueError(f"Candidate memory merge cycle at {current.id}")
-        canonical[item_id] = current
-    return loaded, canonical
+        if current.id in survivors:
+            canonical[item_id] = survivors[current.id]
+    return canonical
 
 
 # Marcos' reminder: a category is a dossier.
@@ -257,15 +256,19 @@ async def prepare_dynamic_category_review(
     candidates = store.dossier_candidate_repo.list_candidates(scope)
     if len(candidates) < cluster_size:
         return []
-    _, canonical_by_source = _load_candidate_lineage(
+    canonical_by_source = _load_candidate_lineage(
         store, {candidate.item_id for candidate in candidates}, scope
     )
     grouped: dict[str, list[Any]] = {}
     canonical_items: dict[str, MemoryItem] = {}
     for candidate in candidates:
-        canonical = canonical_by_source[candidate.item_id]
+        canonical = canonical_by_source.get(candidate.item_id)
+        if canonical is None:
+            continue
         grouped.setdefault(canonical.id, []).append(candidate)
         canonical_items[canonical.id] = canonical
+    if len(grouped) < cluster_size:
+        return []
 
     def node_key(item_id: str) -> tuple[datetime, str, str]:
         first = min(grouped[item_id], key=lambda row: (row.created_at, row.id))
@@ -697,7 +700,7 @@ def apply_dynamic_category_review(
             "resolved_candidates": accepted,
             "considered_candidates": list(current.values()),
         }
-    _, canonical = _load_candidate_lineage(
+    canonical = _load_candidate_lineage(
         store,
         {candidate.item_id for candidate in current.values()},
         scope,
@@ -708,7 +711,7 @@ def apply_dynamic_category_review(
     )
     reviewed_items = {entry["item"].id: entry["item"] for entry in bundle["memories"]}
     current_items = {item.id: item for item in canonical.values()}
-    if {
+    if any(candidate.item_id not in canonical for candidate in current.values()) or {
         item_id: (item.updated_at, item.memory_ref, item.merged_into)
         for item_id, item in reviewed_items.items()
     } != {

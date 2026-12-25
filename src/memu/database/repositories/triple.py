@@ -74,6 +74,17 @@ class TripleRepo(Protocol):
         self, entity_id: str, where: Mapping[str, Any], session: Any,
     ) -> None: ...
 
+    def resolved_memory_edges(
+        self,
+        predicates: Collection[str] | None,
+        where: Mapping[str, Any] | None,
+        *,
+        session: Any | None = None,
+        as_of: datetime | None = None,
+    ) -> list[tuple[str, str, str]]:
+        """Scoped (subject, predicate, object) links through surviving endpoints."""
+        ...
+
     def get_connected_memory_edges(
         self,
         memory_ids: list[str],

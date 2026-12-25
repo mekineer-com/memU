@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
 
+from memu.app.dossier import _DossierLineage
 from memu.database.models import entity_is_ignored
 from memu.utils.taxonomy import format_category_summary_line
 from memu.database.vector import (
@@ -32,6 +33,74 @@ if TYPE_CHECKING:
     from memu.app.service import Context
     from memu.app.settings import RetrieveConfig
     from memu.database.interfaces import Database
+
+
+def _ordinary_memory(item: Any) -> bool:
+    return item.memory_type != "narrative_self" and not (item.extra or {}).get("apimw_subconscious_insight")
+
+
+def add_memory_changes(
+    items: list[dict[str, Any]],
+    store: Database,
+    where: Mapping[str, Any],
+    *,
+    limit: int,
+    pool: Mapping[str, Any] | None = None,
+) -> None:
+    """Connect selected memories to their latest state, or one step back on reverse hits."""
+    selected = {
+        item["id"]: item for item in items
+        if item.get("memory_type") not in {"narrative_self", "procedural"}
+    }
+    if not selected:
+        return
+    changes = store.triple_repo.resolved_memory_edges(["evolved_into"], where)
+    forward: dict[str, list[str]] = {}
+    for earlier, _, later in changes:
+        forward.setdefault(earlier, []).append(later)
+
+    pairs: list[tuple[str, str]] = []
+    for seed in selected:
+        # Skip unselected intermediate steps, not a selected link in the story.
+        pending = list(forward.get(seed, []))
+        seen = {seed}
+        while pending:
+            mid = pending.pop()
+            if mid in seen:
+                continue
+            seen.add(mid)
+            if mid in selected or mid not in forward:
+                pairs.append((seed, mid))
+            else:
+                pending.extend(forward[mid])
+    reached = {later for _, later in pairs}
+    pairs.extend(
+        (earlier, later) for earlier, _, later in changes
+        if later in selected and later not in reached and later not in forward
+    )
+    if not pairs:
+        return
+    if pool is None:
+        pool = store.memory_item_repo.list_items_by_ids(
+            {mid for pair in pairs for mid in pair}, where, include_embeddings=False,
+        )
+    for earlier, later in pairs:
+        row = pool.get(later)
+        if row is None or not _ordinary_memory(row):
+            continue
+        neighbor = later if earlier in selected else earlier
+        if neighbor not in selected and limit > 0:
+            other = pool.get(neighbor)
+            if other is None or not _ordinary_memory(other):
+                continue
+            selected[neighbor] = {**other.model_dump(exclude={"embedding"}), "score": 0.0}
+            items.append(selected[neighbor])
+            limit -= 1
+        # A full graph quota must never leave an old hit looking current.
+        if earlier in selected:
+            selected[earlier].setdefault("evolved_into", []).append({
+                key: getattr(row, key) for key in ("id", "memory_type", "summary", "happened_at", "created_at")
+            })
 
 
 class RetrieveMixin:
@@ -362,6 +431,40 @@ class RetrieveMixin:
         })
         return state
 
+    def _check_dossier_citations(
+        self, state: WorkflowState, summaries: dict[str, str], categories: dict[str, Any],
+    ) -> list[int]:
+        """Do not rely on stale prose while a cited change awaits dossier review."""
+        refs = {ref for summary in summaries.values() for ref in self.extract_memory_refs(summary)}
+        if not refs:
+            return []
+        lineage = _DossierLineage(state["store"], state["where"], {}, refs=refs)
+        corrected: set[int] = set()
+        requested = []
+        for item in lineage.items.values():
+            if item.memory_ref not in refs:
+                continue
+            current, _ = lineage.survivor(item.id)
+            # A cited duplicate may lead to a keeper that was later corrected.
+            original = item
+            while original.merged_into:
+                original = lineage.items[original.merged_into]
+            if current != original.id:
+                corrected.add(item.memory_ref)
+            if item.memory_ref in corrected or current in lineage.progressions:
+                requested.append(item.memory_ref)
+        if corrected:
+            for cid, summary in summaries.items():
+                lines = []
+                for line in summary.splitlines():
+                    stale = corrected.intersection(self.extract_memory_refs(line))
+                    if stale:
+                        line = " ".join(f"[M{ref}] was corrected." for ref in sorted(stale))
+                    lines.append(line)
+                summaries[cid] = "\n".join(lines)
+                categories[cid] = categories[cid].model_copy(update={"summary": summaries[cid]})
+        return requested
+
     async def _rag_category_sufficiency(self, state: WorkflowState, step_context: Any) -> WorkflowState:
         if not state.get("needs_retrieval"):
             state["proceed_to_items"] = False
@@ -369,14 +472,19 @@ class RetrieveMixin:
             return state
 
         retrieved_content = ""
+        changed_refs = []
         hits = [] if bool(state.get("force_retrieve")) else (state.get("category_hits") or [])
         if hits:
             store = state["store"]
             where_filters = state["where"]
             category_pool = state.get("category_pool") or store.memory_category_repo.list_categories(where_filters)
+            lookup = state.get("category_summary_lookup", {})
+            summaries = {cid: lookup.get(cid) or category_pool[cid].summary or "" for cid, _ in hits}
+            if state.get("as_of") is None:
+                changed_refs = self._check_dossier_citations(state, summaries, category_pool)
             retrieved_content = self._format_category_content(
                 hits,
-                state.get("category_summary_lookup", {}),
+                summaries,
                 categories=category_pool,
             )
 
@@ -406,9 +514,8 @@ class RetrieveMixin:
                 include_mental_health_query=mental_health_enabled,
                 llm_client=llm_client,
             )
-        state["requested_memory_refs"] = (
-            self.extract_memory_refs(raw_response) if retrieved_content else []
-        )
+        requested = self.extract_memory_refs(raw_response) if retrieved_content else []
+        state["requested_memory_refs"] = list(dict.fromkeys(requested + changed_refs))
         if state.get("temporal_start") is None and state.get("temporal_end") is None:
             state["temporal_start"], state["temporal_end"] = self._extract_temporal_range(raw_response)
         if mental_health_enabled:
@@ -443,7 +550,7 @@ class RetrieveMixin:
         item_id: str,
         where: Mapping[str, Any] | None = None,
     ) -> datetime | None:
-        edges = store.triple_repo.get_edges_from(item_id, predicate="evolved_into", where=where)
+        edges = store.triple_repo.get_edges_from(item_id, predicate="superseded_by", where=where)
         if not edges:
             return None
         # SQLite strips the timezone from UTC triple timestamps.
@@ -488,8 +595,15 @@ class RetrieveMixin:
         exact_ids: list[str] = []
         for memory_ref in requested_refs:
             item = store.memory_item_repo.get_item_by_memory_ref(memory_ref, where_filters)
-            while item is not None and item.merged_into:
+            seen: set[str] = set()
+            while item is not None and item.id not in items_pool and item.id not in seen:
+                seen.add(item.id)
                 target_id = item.merged_into
+                if not target_id and not include_superseded:
+                    edges = store.triple_repo.get_edges_from(item.id, "superseded_by", where=where_filters)
+                    target_id = edges[0].object_id if edges else None
+                if not target_id:
+                    break
                 item = store.memory_item_repo.list_items_by_ids(
                     {target_id}, where_filters, include_superseded=True, include_merged=True,
                     include_embeddings=False,
@@ -501,6 +615,7 @@ class RetrieveMixin:
             state["item_pool"] = items_pool
             state["graph_provenance"] = {}
             state["graph_edges"] = {}
+            state["seed_count"] = len(exact_ids)
             return state
         qvec = state.get("query_vector")
         if qvec is None:
@@ -548,12 +663,10 @@ class RetrieveMixin:
         graph_cfg = self.retrieve_config.graph
         graph_provenance: dict[str, str] = {}
         graph_edges: dict[str, tuple[str, str]] = {}
+        state["seed_count"] = len(set(exact_ids).union(mid for mid, _ in vector_hits))
 
         if graph_cfg.enabled:
-            eligible_graph_ids = {
-                mid for mid, item in items_pool.items()
-                if item.memory_type != "narrative_self" and not (item.extra or {}).get("apimw_subconscious_insight")
-            }
+            eligible_graph_ids = {mid for mid, item in items_pool.items() if _ordinary_memory(item)}
             entity_seed_ids: list[str] = []
             expanded_ids: list[str] = []
             matched_entities = self._find_entity_matches(state["active_query"], store, where_filters)
@@ -616,6 +729,13 @@ class RetrieveMixin:
             deduped = deduped[:graph_cfg.max_graph_results]
             # score=0.0 is a sentinel for graph-expanded hits (no cosine score); not a weak match
             vector_hits = list(vector_hits) + [(mid, 0.0) for mid in deduped]
+
+            if not include_superseded and any(item.memory_type == "narrative_self" for item in items_pool.values()):
+                snapshots = store.memory_item_repo.vector_search_items(
+                    qvec, 1, where={**where_filters, "memory_type": "narrative_self"},
+                )
+                if snapshots and snapshots[0][1] >= graph_cfg.min_entity_similarity:
+                    state["earlier_self"] = snapshots[0]
 
         exact_id_set = set(exact_ids)
         state["item_hits"] = [(item_id, 0.0) for item_id in exact_ids] + [
@@ -709,8 +829,7 @@ class RetrieveMixin:
                 categories_pool,
             )
             response["items"] = self._materialize_hits(state.get("item_hits", []), items_pool)
-            # These memory rows have dedicated prompt paths; retrieving them as
-            # ordinary memories duplicates or bloats the turn context.
+            # Snapshots have a separate one-result similarity search.
             response["items"] = [
                 it for it in response["items"]
                 if (it.get("memory_type") or "") != "narrative_self"
@@ -722,9 +841,9 @@ class RetrieveMixin:
                 item_id = item_data.get("id")
                 if not item_id:
                     continue
-                evolved_at = self._find_superseded_at(store, item_id, where_filters)
-                if evolved_at is not None:
-                    item_data["superseded_at"] = evolved_at
+                superseded_at = self._find_superseded_at(store, item_id, where_filters)
+                if superseded_at is not None:
+                    item_data["superseded_at"] = superseded_at
                 if item_id in graph_provenance:
                     item_data["via_graph"] = graph_provenance[item_id]
                 if item_id in graph_edges:
@@ -741,6 +860,18 @@ class RetrieveMixin:
                         "extra": seed.extra,
                         "superseded_at": self._find_superseded_at(store, seed.id, where_filters),
                     }
+            if not include_superseded and "seed_count" in state and self.retrieve_config.graph.enabled:
+                seeds = state["seed_count"]
+                limit = self.retrieve_config.graph.max_graph_results
+                items = response["items"]
+                add_memory_changes(items, store, where_filters, limit=limit, pool=items_pool)
+                # Reserve graph slots for updates before entity/association hits.
+                updates = {new["id"] for it in items[:seeds] for new in it.get("evolved_into", [])}
+                items[seeds:] = sorted(items[seeds:], key=lambda it: (
+                    it["id"] not in updates, not it.get("evolved_into"),
+                ))[:limit]
+                if state.get("earlier_self"):
+                    items.extend(self._materialize_hits([state["earlier_self"]], items_pool))
             lanes = state.get("resource_candidate_lanes") or {}
             resources_pool = state.get("resource_pool") or {}
             response["resource_candidates"] = self._materialize_resource_candidates(lanes, resources_pool)
