@@ -69,6 +69,11 @@ def test_resolve_entry_happened_at_uses_memory_selected_day() -> None:
     assert service._resolve_entry_happened_at(None, happened_at_map) is None
 
 
+def test_recalled_day_must_survive_local_time_conversion():
+    with pytest.raises(ValueError, match="local time"):
+        _service()._resolve_entry_happened_at("0001-01-01", {"2026-01-02": datetime(2026, 1, 2)})
+
+
 @pytest.fixture(params=["UTC", "America/Lima", "America/New_York"])
 def host_timezone(request, monkeypatch):
     if not hasattr(time, "tzset"):

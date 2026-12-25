@@ -1729,7 +1729,7 @@ class MemorizeMixin:
                         "summary": normalized_summary,
                         "item": normalized_item,
                         "categories": episode_categories,
-                        "day": day,
+                        "day": day.isoformat(),
                     }
                 )
             return routed_types, episodes

@@ -4,7 +4,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from itertools import groupby
 from typing import Any
 
@@ -277,6 +277,18 @@ def _elapsed_calendar_months(older: datetime, newer: datetime) -> int:
     if newer.day < older.day:
         months -= 1
     return max(0, months)
+
+
+def memory_timestamp(day: date | None) -> datetime | None:
+    if day is None:
+        return None
+    happened_at = datetime.combine(day, time.min)
+    # SQLite rereads interpret event times in local time.
+    try:
+        happened_at.astimezone()
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError("day cannot be represented in local time") from exc
+    return happened_at
 
 
 def parse_happened_at(raw: Any) -> datetime | None:

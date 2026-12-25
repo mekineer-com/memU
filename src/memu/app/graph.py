@@ -4,7 +4,7 @@ import base64
 import logging
 import re
 from collections.abc import Iterable, Mapping
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from time import perf_counter
 from types import EllipsisType
 from typing import Any, Literal, get_args
@@ -18,6 +18,7 @@ from memu.app.memorize_speakers import _normalize_speaker_slug
 from memu.database.models import DossierKind, MemoryCategory, MemoryType, Triple, entity_is_ignored, normalize_entity_name
 from memu.database.sqlite.repositories.memory_item_repo import atomic_current
 from memu.database.vector import cosine_similarity, cosine_topk
+from memu.utils.conversation import memory_timestamp
 from memu.utils.taxonomy import DOSSIER_KINDS, dossier_scope
 
 SEMANTIC_PREDICATES = ["causes", "evokes", "conflicts_with", "parallels", "shapes"]
@@ -38,18 +39,6 @@ def _scoped_speaker(role: str | None, scope: Mapping[str, Any]) -> tuple[str | N
         if name:
             return _normalize_speaker_slug(role, name), name
     return None, None
-
-
-def _memory_timestamp(day: date | None) -> datetime | None:
-    if day is None:
-        return None
-    happened_at = datetime.combine(day, time.min)
-    # SQLite rereads interpret event times in local time.
-    try:
-        happened_at.astimezone()
-    except (ValueError, OverflowError, OSError) as exc:
-        raise ValueError("day cannot be represented in local time") from exc
-    return happened_at
 
 
 def _normalize_search_memory_ref(value: str) -> int | None:
@@ -1495,7 +1484,7 @@ class GraphMixin:
             return None
         if expected_summary is not None and current.summary != expected_summary:
             raise ValueError("summary_snapshot_stale")
-        happened_at = ... if day is ... else _memory_timestamp(day)
+        happened_at = ... if day is ... else memory_timestamp(day)
         if day is not ... and current.memory_type not in get_args(ChatMemoryType):
             raise ValueError("this memory type does not support date edits")
         if memory_type is not None and (
@@ -1555,7 +1544,7 @@ class GraphMixin:
     ) -> dict[str, Any]:
         return await self._graph_create_memory(
             text, where=where, memory_type="knowledge", source_role="user", approve=True,
-            happened_at=_memory_timestamp(day),
+            happened_at=memory_timestamp(day),
         )
 
     async def graph_create_chat_memory(
@@ -1569,7 +1558,7 @@ class GraphMixin:
     ) -> dict[str, Any]:
         return await self._graph_create_memory(
             text, where=dossier_scope(where), memory_type=memory_type, source_role=source_role, approve=False,
-            happened_at=_memory_timestamp(day),
+            happened_at=memory_timestamp(day),
         )
 
     async def _graph_create_memory(
